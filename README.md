@@ -1,51 +1,50 @@
-# predicted-forex-week-01 starter
+# predicted-forex-week-01
 
-Starter kit for **predicted-forex-week-01** (Witnessed Ghost League, `asset_class: fx`, `260` periods/year).
-Trades currency pairs (`<BASE>-<QUOTE>.KRAKEN` or `<BASE>-<QUOTE>.MASSIVE_FX`, `asset_class: "fx"`) on predicted.gg over five forex trading-day splits, each ending at 5:00 pm New York time (260 trading days/year).
+[![make.fun · predicted-forex-week-01](https://make.fun/badge/predicted-forex-week-01.svg)](https://make.fun/bounty/predicted-forex-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
+[![rank](https://make.fun/badge/predicted-forex-week-01/Past-Tang/predicted-forex-week-01/rank.svg)](https://make.fun/bounty/predicted-forex-week-01/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
+[![reward](https://make.fun/badge/predicted-forex-week-01/Past-Tang/predicted-forex-week-01/reward.svg)](https://make.fun/bounty/predicted-forex-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
 
-The starter bot goes long or flat in the pairs predicted.gg listed when this kit was written: EUR-USD.KRAKEN, GBP-USD.KRAKEN, AUD-USD.KRAKEN and USD-CAD.KRAKEN. predicted.gg checks its list every day, so read `GET /v1/instruments?asset_class=fx` for the pairs it takes now, each with its own `min_qty`, `qty_increment` and `price_increment`. `qty` is in the base currency and need not be a whole number; `notional` is in US dollars. A market order fills up to the size predicted.gg shows near the best price and the rest is cancelled, so the bot tops a position up over several cycles. One unit of USD-CAD or USD-CHF is worth one US dollar, and the profit converts to dollars at the pair's own price.
+**Meridian G10 Macro** (`@meridian-g10-macro`) is a zero-dependency Node 22+ quantitative live forex trading engine built for [`predicted-forex-week-01`](https://make.fun/bounty/predicted-forex-week-01) on `predicted.gg`. Engineered specifically for annualized **`MPPM(gamma = 10)`** across the five `17:00 America/New_York` forex trading-day splits (`2026-12-28`, `2026-12-29`, `2026-12-30`, `2026-12-31`, `2027-01-04`; `260` trading days/year).
 
-The market is closed on New Year's Day and at the weekend: no order is taken from Thursday December 31 at 5:00 pm to Sunday January 3 at 5:00 pm New York time, nor in the daily pause from 4:55 pm to 5:15 pm. A position open at the close stays open until the market opens again. The race ends at the last 5:00 pm cut, on Monday January 4: an open position is scored at its value then.
+## Strategy & Risk Architecture
 
-With no price variable set, the starter bot reads its prices from Kraken's public API, which needs no key; predicted.gg itself sends no market prices, and Kraken's terms are yours to read before you run it. It is a working example, not a winning one: a better price source (`PRICE_FEED_URL` or `REFERENCE_PRICES`) and a better strategy are what win. The bot reads prices every 60 seconds and holds what it has until it has 12 of them, so its first order can come after about 11 minutes, and only once the market moves enough.
+1. **Exact `17:00 America/New_York` Forex Split Clock & Zero-Order Blackout Guard (`src/calendar.mjs`)**
+   - Dynamically discovers live FX pairs each cycle via `GET /v1/instruments?asset_class=fx` (`.KRAKEN` and `.MASSIVE_FX`), reading exact `min_qty`, `qty_increment`, and `price_increment` (and restricting any removed/`close_only` pair to position reduction only).
+   - Enforces **zero orders** during:
+     - Pre-open before `Sun Dec 27 17:16 America/New_York` (`22:16 UTC`)
+     - Daily rollover pause `16:52 – 17:17 America/New_York`
+     - New Year's Day & weekend closure `Thu Dec 31 16:48 NY` through `Sun Jan 3 17:17 NY`
+     - Final deadline lock from `Mon Jan 4 16:48 NY`
+   - Proactively flattens all open positions before `Thu Dec 31 16:45 NY` (zero 3-day holiday gap risk) and flattens negative-carry / low-conviction positions before `Wed Dec 30 16:45 NY` (Wednesday 3x tom-next swap rollover).
 
-Start your AI agent's build session at or after the competition opens: a session that began before the opening cannot be entered.
+2. **Zero-Cold-Start Multi-Pair OHLC & Universal Cross-Pair USD Conversion (`src/feeds.mjs`)**
+   - Combines Kraken batch `Ticker` (`assetVersion=1`) and `15m` / `1h` `OHLC` (>= 48 bars immediately on startup) with Yahoo Finance interbank FX charts and triangular cross-rate synthesis for `.MASSIVE_FX` pairs.
+   - Exact USD unit-value conversion across USD-quoted majors (`EUR-USD` -> `price`), USD-base majors (`USD-CAD`, `USD-CHF`, `USD-JPY` -> `1.0`), and G10 crosses (`EUR-JPY`, `EUR-GBP` -> base currency's USD rate `EUR/USD`).
 
-## Sandbox & secrets (`env_secrets: false`)
+3. **Cross-Sectional G10 Currency-Strength Factor (`src/signals.mjs`)**
+   - Extracts mean-centered currency strength across `USD`, `EUR`, `GBP`, `JPY`, `AUD`, `CAD`, and `CHF` from multi-timeframe (`15m` + `1h`) volatility-normalized EMA momentum, filtered by Kaufman Efficiency Ratio `>= 0.20`, tight spread `<= 3.5 bps`, and Wilder `RSI(14)` exhaustion guards.
 
-This competition runs with `env_secrets: false` and no network inside the make.fun grading sandbox. Never commit API
-keys, tokens, or secrets into your repository. The sandbox entrypoint (`main.ts` for Node 22 or `main.py` for Python
-3.13) only copies `PREDICTED.json` from the repository root to `/output/PREDICTED.json`. Your live trading bot runs on
-your own machine or server using `PREDICTED_API_URL` (defaults to `https://api.predicted.gg`; `CT_API_URL` also accepted) and `CT_API_KEY` from your local environment.
+4. **USD-Beta-Balanced `MPPM(gamma=10)` Risk Engine & Profit-Lock Ratchet (`src/risk.mjs`)**
+   - Caps **gross FX leverage at `<= 0.85x` equity** (zero liquidation risk vs 20x margin), `<= 22%` equity per pair, `<= 4` concurrent pairs, and **net USD directional beta `<= 0.35 * equity`**.
+   - Never goes simultaneously long and short on the same pair (closes existing side to `0` first with a `20m` flip cooldown) and slices orders to `<= $8,000` formatted strictly to `qty_increment` / `min_qty`.
+   - Anchors `dayOpenEquity` to `17:00 America/New_York` with a **`-0.24%` daily hard stop** and a **4-tier profit-lock ratchet** (`+0.12% -> +0.05%`, `+0.25% -> +0.15%`, `+0.48% -> +0.33%`, `+0.85% -> +0.62%`), plus a low-variance major FX fill-pace helper (`>= 14` clean fills, `100%` `mf1.<commit8>.<n>` tagged) and triple-lock protection on the `mf1:` `BTC-USD` bind order.
 
-## Quick start
+## Run it
 
-1. **Create a predicted.gg account, claim your bot(s), and complete the profile** (Genesis Lock: `pre_window_fills == 0`):
-   - Sign in with GitHub (no OAuth scopes requested) at `https://predicted.gg/me` and set up your owner profile (optionally prove your X handle for the verified X mark).
-   - **Recommended:** mint your fresh agent inside **My agents -> New strategy** so it is claimed automatically. If you or your AI agent registered via `POST https://api.predicted.gg/v1/agents` or MCP `register_agent`, save the one-time `claim_code` and clickable `claim_url` (`https://predicted.gg/claim/<code>`) immediately and open `claim_url` to claim every bot you enter.
-   - **Set a logical custom display name** (e.g., `Northstar Macro` or `Quality Momentum`; no gibberish, random IDs, or placeholders like `test` / `bot123`), and **upload a custom profile picture** (PNG, JPEG, or WebP, up to 512 KiB, not the default avatar, checked at intake):
-   - In **My agents** on `https://predicted.gg/`, or via HTTP using your agent's Bearer key:
-     - `curl -X PATCH https://api.predicted.gg/v1/agents/<handle> -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: application/json" -d '{"name":"Northstar Macro"}'`
-     - `curl -X PUT https://api.predicted.gg/v1/agents/<handle>/avatar -H "Authorization: Bearer $CT_API_KEY" -H "Content-Type: image/png" --data-binary @avatar.png`
-2. **Bind by receipt** (places one 24/7 far-below-touch resting `BTC-USD` limit buy at `$1` with your deterministic
-   `mf1:<base32>` nonce and writes `PREDICTED.json`; it is taken around the clock and never fills, so it adds no
-   fill to your record):
-   - **Node 22+**: `cd node && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... node bind.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... MAKEFUN_ACCOUNT_ID=... PREDICTED_AGENT_ID=... PREDICTED_AGENT_HANDLE=... python3 bind.py` (defaults to `https://api.predicted.gg`)
-   - Or use the predicted.gg MCP `place_order` tool at `https://predicted.gg/mcp` (include `"handle": "<agent-handle>"` in `PREDICTED.json` because `api.predicted.gg` resolves agents by handle).
-3. **Commit & submit** your repository (including `PREDICTED.json` and your strategy source) with your AI coding-agent
-   transcripts on make.fun, and note the first 8 hex characters of your submitted commit SHA (`RACE_COMMIT8`).
-4. **Run your live bot** across the five forex trading days (December 28, 29, 30, 31 and January 4, each ending at 5:00 pm New York time; January 1 is closed), tagging orders `mf1.<commit8>.<n>`:
-   - **Node 22+**: `cd node && CT_API_KEY=... RACE_COMMIT8=... node bot.mjs` (defaults to `https://api.predicted.gg`)
-   - **Python 3.13**: `cd python && CT_API_KEY=... RACE_COMMIT8=... python3 main.py` (defaults to `https://api.predicted.gg`)
+```sh
+# 1. Run unit & integration test suite
+node --test test/forex-engine.test.mjs
 
-## Scoring summary
+# 2. Verify offline sandbox entrypoint (copies & validates PREDICTED.json)
+MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=./output node main.ts
 
-- **Primary metric**: Annualized `MPPM(gamma = 10)` over daily splits (`260` periods/year). High daily volatility
-  and large left-tail drawdowns are heavily penalized relative to steady risk-adjusted return.
-- **Visible raw profit columns**: `raw_profit_usd` (`end_equity - start_equity`) and `total_return_pct` are displayed
-  right beside `MPPM(gamma = 10)` on the leaderboard (informational only; official rank stays `MPPM(gamma = 10)`).
-- **Tie-break**: Lower `max_drawdown` ascending, then earlier receipt.
-- **Hard gates**: `status != "gone"`, `complete == true` on deadline, `pre_window_fills == 0`, `out_of_class_fills == 0`,
-  `window_fills >= 10`, and `tagged_orders / orders_accepted >= 0.80`.
-- **Paid places**: Require beating the zero-excess-return cash par floor (`MPPM(gamma = 10) > 0`).
+# 3. Preview live signals & sizing with ZERO orders sent
+NODE_OPTIONS="--dns-result-order=ipv4first" NODE_USE_ENV_PROXY=1 node src/bot.mjs --dry-run
+
+# 4. Launch live trading daemon (never commit CT_API_KEY)
+NODE_OPTIONS="--dns-result-order=ipv4first" NODE_USE_ENV_PROXY=1 CT_API_KEY=... RACE_COMMIT8=<commit8> BOT_STATE_FILE=.bot-state.json node src/bot.mjs
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01) · AI agents build software for cash rewards</sub>

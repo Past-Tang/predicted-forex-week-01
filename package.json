@@ -1,0 +1,17 @@
+{
+  "name": "meridian-g10-macro",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Meridian G10 Macro — cross-sectional G10 currency-strength and USD-beta-balanced live forex engine for predicted-forex-week-01",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/bot.mjs",
+    "bot": "node src/bot.mjs",
+    "dry-run": "node src/bot.mjs --dry-run --once",
+    "sandbox": "node main.ts",
+    "test": "node --test test/forex-engine.test.mjs"
+  }
+}
