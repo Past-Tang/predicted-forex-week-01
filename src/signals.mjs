@@ -9,7 +9,7 @@
  *   - G10 overnight policy rate carry table (for Wednesday 3x tom-next swap guard)
  */
 
-import { CORE_G10_CURRENCIES } from './feeds.mjs';
+import { CORE_G10_CURRENCIES, LIQUID_G10_MAJORS } from './feeds.mjs';
 
 /** Approximate G10 benchmark policy rates (% annualized) for tom-next carry estimation. */
 export const POLICY_RATE_ANNUAL_PCT = Object.freeze({
@@ -27,14 +27,14 @@ export const POLICY_RATE_ANNUAL_PCT = Object.freeze({
 const BROKER_SWAP_HAIRCUT_PCT = 0.55;
 
 export const DEFAULT_SIGNAL_CONFIG = Object.freeze({
-  maxSpreadBps: 3.5,
-  holdMaxSpreadBps: 4.5,
-  maxDivergenceBps: 30,
-  maxFlashBarAtrMultiple: 3.6,
-  minEfficiencyRatio: 0.20,
-  minConviction: 0.32,
-  rsiLongMax: 73,
-  rsiShortMin: 27,
+  maxSpreadBps: 1.8,              // v2 tight live spread gate <= 1.8 bps
+  holdMaxSpreadBps: 2.6,          // tight hold spread ceiling for open majors
+  maxDivergenceBps: 25,
+  maxFlashBarAtrMultiple: 3.4,
+  minEfficiencyRatio: 0.34,       // v2 Kaufman Efficiency ER >= 0.34
+  minConviction: 0.36,
+  rsiLongMax: 72,
+  rsiShortMin: 28,
 });
 
 /** Estimates net annualized carry (% of notional) after typical tom-next financing spread. */
@@ -128,14 +128,16 @@ function clamp(val, lo, hi) {
 
 function computeHorizonTrendZ(bars, fastPeriod, slowPeriod, slopeLookback) {
   if (!Array.isArray(bars) || bars.length < Math.max(slowPeriod, slopeLookback + 2)) {
-    return { trendZ: 0, atrFrac: 0.0015, er: 0, rsi: 50 };
+    return { trendZ: 0, atrFrac: 0.0015, er: 0, rsi: 50, emaSign: 0 };
   }
   const closes = bars.map((b) => b.close);
   const lastClose = closes[closes.length - 1];
   const atrFrac = computeAtrFraction(bars, 14);
   const emaFast = computeEma(closes.slice(-slowPeriod * 2), fastPeriod);
   const emaSlow = computeEma(closes.slice(-slowPeriod * 2), slowPeriod);
-  const emaDiffZ = ((emaFast - emaSlow) / lastClose) / atrFrac;
+  const emaDiff = emaFast - emaSlow;
+  const emaSign = Math.abs(emaDiff) > lastClose * 1e-6 ? Math.sign(emaDiff) : 0;
+  const emaDiffZ = (emaDiff / lastClose) / atrFrac;
 
   const anchorIdx = Math.max(0, closes.length - 1 - slopeLookback);
   const anchorClose = closes[anchorIdx];
@@ -145,7 +147,7 @@ function computeHorizonTrendZ(bars, fastPeriod, slowPeriod, slopeLookback) {
   const er = computeKaufmanEfficiencyRatio(closes, slopeLookback);
   const rsi = computeWilderRsi(closes, 14);
 
-  return { trendZ, atrFrac, er, rsi };
+  return { trendZ, atrFrac, er, rsi, emaSign };
 }
 
 /**
@@ -189,10 +191,13 @@ export function evaluateG10Signals(marketSnapshot, config = {}) {
       quote,
       mid,
       isG10Pair,
+      isLiquidMajor: LIQUID_G10_MAJORS.includes(pair),
       bars15mCount: bars15m.length,
       bars1hCount: bars1h.length,
       z15m: h15.trendZ,
       z1h: h1.trendZ,
+      emaSign15m: h15.emaSign,
+      emaSign1h: h1.emaSign,
       pairTrendZ,
       atrFrac15m: h15.atrFrac,
       atrFrac1h: h1.atrFrac,
@@ -273,12 +278,17 @@ export function evaluateG10Signals(marketSnapshot, config = {}) {
     const tipBar = snap.bars15m?.[snap.bars15m.length - 1];
     const tipRangeFrac = tipBar && tipBar.close > 0 ? (tipBar.high - tipBar.low) / tipBar.close : 0;
     const flashSpikeOk = tipRangeFrac <= cfg.maxFlashBarAtrMultiple * diag.atrFrac15m;
+    const emaAligned =
+      diag.emaSign15m !== 0 &&
+      diag.emaSign15m === diag.emaSign1h &&
+      diag.emaSign15m === direction;
 
     const entryEligible = Boolean(
-      diag.isG10Pair &&
+      diag.isLiquidMajor &&
       hasHistory &&
       spreadOk &&
       erOk &&
+      emaAligned &&
       divergenceOk &&
       flashSpikeOk &&
       !rsiExhausted &&
@@ -300,6 +310,7 @@ export function evaluateG10Signals(marketSnapshot, config = {}) {
       csDiff,
       pairTrendZ: diag.pairTrendZ,
       efficiencyRatio: diag.efficiencyRatio,
+      emaAligned,
       rsi15m: diag.rsi15m,
       rsi1h: diag.rsi1h,
       atrFrac15m: diag.atrFrac15m,
@@ -308,6 +319,7 @@ export function evaluateG10Signals(marketSnapshot, config = {}) {
       quoteRank,
       rankGap,
       isG10Pair: diag.isG10Pair,
+      isLiquidMajor: diag.isLiquidMajor,
       hasHistory,
       spreadOk,
       holdSpreadOk,

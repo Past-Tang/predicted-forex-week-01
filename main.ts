@@ -1,10 +1,10 @@
 /**
- * Meridian G10 Macro — Offline Sandbox Entrypoint (`program/v1`, Node 22+, stdlib only).
+ * Meridian London-NY FX (v2) — Offline Sandbox Entrypoint (`program/v1`, Node 22+, stdlib only).
  *
  * Validates `/bot/PREDICTED.json` against every `predicted-forex-week-01` bind-by-receipt
- * hard gate (byte budget <= 16,384, handle format, cryptographic SHA-256 / RFC 4648 base32
- * `mf1:` bind nonce, far-below-touch $1 BTC-USD resting GTC limit order, and signed Ed25519
- * witness receipt), then writes deterministic byte-identical output to `/output/PREDICTED.json`.
+ * hard gate (byte budget <= 16,384, bound v2 handle `meridian-london-ny-fx`, cryptographic
+ * SHA-256 / RFC 4648 base32 `mf1:` bind nonce, far-below-touch $1 BTC-USD resting GTC limit
+ * order, and 64-byte Ed25519 witness receipt), then writes byte-identical `/output/PREDICTED.json`.
  */
 
 import { createHash } from 'node:crypto';
@@ -14,6 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 const MAX_BIND_FILE_BYTES = 16_384;
 const COMPETITION_SLUG = 'predicted-forex-week-01';
+export const EXPECTED_BOUND_HANDLE = 'meridian-london-ny-fx';
 const RFC4648_LOWER_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
 const HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const NONCE_PATTERN = /^mf1:[a-z2-7]{40}$/;
@@ -34,6 +35,8 @@ export interface BindOrderRecord {
   time_in_force: string;
   status: string;
   filled_qty: string;
+  seq?: number;
+  event_seq?: number;
 }
 
 export interface BindReceiptRecord {
@@ -47,6 +50,8 @@ export interface BindReceiptRecord {
   commitment: string;
   signature: string;
   server_time: string;
+  seq?: number;
+  event_seq?: number;
 }
 
 export interface PredictedBindDocument {
@@ -106,6 +111,7 @@ export function validatePredictedBindBytes(
   rawBytes: Buffer,
   expectedAccountId?: string,
   expectedSlug: string = COMPETITION_SLUG,
+  expectedHandle: string = EXPECTED_BOUND_HANDLE,
 ): PredictedBindDocument {
   if (rawBytes.byteLength === 0 || rawBytes.byteLength > MAX_BIND_FILE_BYTES) {
     throw new Error(
@@ -127,6 +133,9 @@ export function validatePredictedBindBytes(
   const doc = parsed as PredictedBindDocument;
   if (typeof doc.handle !== 'string' || !HANDLE_PATTERN.test(doc.handle)) {
     throw new Error(`Invalid predicted.gg agent handle: ${String(doc.handle)}`);
+  }
+  if (expectedHandle && doc.handle !== expectedHandle) {
+    throw new Error(`Bound handle mismatch: expected ${expectedHandle}, got ${doc.handle}`);
   }
 
   const { order, receipt } = doc;
@@ -177,6 +186,12 @@ export function validatePredictedBindBytes(
   if (receipt.version !== 1 || receipt.log_origin !== 'predicted.gg/log') {
     throw new Error(`Unexpected receipt metadata: version=${String(receipt.version)}, origin=${String(receipt.log_origin)}`);
   }
+  if (
+    (order.seq !== undefined && receipt.seq !== undefined && order.seq !== receipt.seq) ||
+    (order.event_seq !== undefined && receipt.event_seq !== undefined && order.event_seq !== receipt.event_seq)
+  ) {
+    throw new Error('Sequence mismatch between bind order and signed witness receipt');
+  }
   if (!HEX64_PATTERN.test(receipt.body_hash) || !HEX64_PATTERN.test(receipt.commitment)) {
     throw new Error('Invalid SHA-256 hex digest in receipt.body_hash or receipt.commitment');
   }
@@ -224,7 +239,7 @@ if (isDirectRun) {
     );
     runSandboxEntrypoint(defaultBotDir, process.env.MAKEFUN_OUTPUT_DIR || '/output');
   } catch (err) {
-    console.error(`[meridian-g10-macro] sandbox bind validation failed: ${(err as Error).message}`);
+    console.error(`[meridian-london-ny-fx] sandbox bind validation failed: ${(err as Error).message}`);
     process.exit(1);
   }
 }

@@ -4,30 +4,22 @@
 [![rank](https://make.fun/badge/predicted-forex-week-01/Past-Tang/predicted-forex-week-01/rank.svg)](https://make.fun/bounty/predicted-forex-week-01/leaderboard?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
 [![reward](https://make.fun/badge/predicted-forex-week-01/Past-Tang/predicted-forex-week-01/reward.svg)](https://make.fun/bounty/predicted-forex-week-01?ref=e6t2yqk1&utm_source=github&utm_medium=readme&utm_campaign=predicted-forex-week-01)
 
-**Meridian G10 Macro** (`@meridian-g10-macro`) is a zero-dependency Node 22+ quantitative live forex trading engine built for [`predicted-forex-week-01`](https://make.fun/bounty/predicted-forex-week-01) on `predicted.gg`. Engineered specifically for annualized **`MPPM(gamma = 10)`** across the five `17:00 America/New_York` forex trading-day splits (`2026-12-28`, `2026-12-29`, `2026-12-30`, `2026-12-31`, `2027-01-04`; `260` trading days/year).
+**Meridian London-NY FX (`v2`)** (`@meridian-london-ny-fx`) is a zero-dependency Node 22+ quantitative live forex trading engine built for [`predicted-forex-week-01`](https://make.fun/bounty/predicted-forex-week-01) on `predicted.gg`. Engineered specifically for annualized **`MPPM(gamma = 10)`** across the five `17:00 America/New_York` forex trading-day splits (`2026-12-28`, `2026-12-29`, `2026-12-30`, `2026-12-31`, `2027-01-04`; `260` trading days/year).
 
-## Strategy & Risk Architecture
+## `v2` Microstructure & Risk Architecture
 
-1. **Exact `17:00 America/New_York` Forex Split Clock & Zero-Order Blackout Guard (`src/calendar.mjs`)**
+1. **Prime London + London/NY Overlap Window (`07:00Z–19:30Z` ONLY) & `16:40–17:20 NY` Rollover Shield (`src/calendar.mjs`)**
    - Dynamically discovers live FX pairs each cycle via `GET /v1/instruments?asset_class=fx` (`.KRAKEN` and `.MASSIVE_FX`), reading exact `min_qty`, `qty_increment`, and `price_increment` (and restricting any removed/`close_only` pair to position reduction only).
-   - Enforces **zero orders** during:
-     - Pre-open before `Sun Dec 27 17:16 America/New_York` (`22:16 UTC`)
-     - Daily rollover pause `16:52 – 17:17 America/New_York`
-     - New Year's Day & weekend closure `Thu Dec 31 16:48 NY` through `Sun Jan 3 17:17 NY`
-     - Final deadline lock from `Mon Jan 4 16:48 NY`
-   - Proactively flattens all open positions before `Thu Dec 31 16:45 NY` (zero 3-day holiday gap risk) and flattens negative-carry / low-conviction positions before `Wed Dec 30 16:45 NY` (Wednesday 3x tom-next swap rollover).
+   - Places **zero new entries outside `07:00Z–19:30Z`** (dead Asian hours), holding existing positions overnight only when unrealized profit exceeds `+0.08%` with aligned momentum.
+   - Enforces **zero orders** during the `16:40 – 17:20 America/New_York` daily split rollover shield, New Year's Day + weekend closure (`Thu Dec 31 16:40 NY` through `Sun Jan 3 17:20 NY`), and final lock (`Mon Jan 4 16:40 NY`), while proactively flattening before `Thu Dec 31 16:40 NY` and `Wed Dec 30 16:40 NY` (3x Wednesday swap guard).
 
-2. **Zero-Cold-Start Multi-Pair OHLC & Universal Cross-Pair USD Conversion (`src/feeds.mjs`)**
-   - Combines Kraken batch `Ticker` (`assetVersion=1`) and `15m` / `1h` `OHLC` (>= 48 bars immediately on startup) with Yahoo Finance interbank FX charts and triangular cross-rate synthesis for `.MASSIVE_FX` pairs.
-   - Exact USD unit-value conversion across USD-quoted majors (`EUR-USD` -> `price`), USD-base majors (`USD-CAD`, `USD-CHF`, `USD-JPY` -> `1.0`), and G10 crosses (`EUR-JPY`, `EUR-GBP` -> base currency's USD rate `EUR/USD`).
+2. **Verified Notional & Quantity Accounting Across All 3 FX Pair Types (`src/feeds.mjs`, `src/risk.mjs`)**
+   - Exact round-trip `usd <-> qty` conversion across `XXX-USD` majors (`1 qty = midPrice USD`), `USD-YYY` majors (`USD-CAD`, `USD-CHF`, `USD-JPY` -> `1 qty = $1.00 USD`), and cross pairs (`EUR-GBP`, `EUR-JPY` -> `1 qty = EUR/USD`), cross-checked directly against `/v1/positions` `market_value` with stabilized closed-candle OHLC bars.
 
-3. **Cross-Sectional G10 Currency-Strength Factor (`src/signals.mjs`)**
-   - Extracts mean-centered currency strength across `USD`, `EUR`, `GBP`, `JPY`, `AUD`, `CAD`, and `CHF` from multi-timeframe (`15m` + `1h`) volatility-normalized EMA momentum, filtered by Kaufman Efficiency Ratio `>= 0.20`, tight spread `<= 3.5 bps`, and Wilder `RSI(14)` exhaustion guards.
-
-4. **USD-Beta-Balanced `MPPM(gamma=10)` Risk Engine & Profit-Lock Ratchet (`src/risk.mjs`)**
-   - Caps **gross FX leverage at `<= 0.85x` equity** (zero liquidation risk vs 20x margin), `<= 22%` equity per pair, `<= 4` concurrent pairs, and **net USD directional beta `<= 0.35 * equity`**.
-   - Never goes simultaneously long and short on the same pair (closes existing side to `0` first with a `20m` flip cooldown) and slices orders to `<= $8,000` formatted strictly to `qty_increment` / `min_qty`.
-   - Anchors `dayOpenEquity` to `17:00 America/New_York` with a **`-0.24%` daily hard stop** and a **4-tier profit-lock ratchet** (`+0.12% -> +0.05%`, `+0.25% -> +0.15%`, `+0.48% -> +0.33%`, `+0.85% -> +0.62%`), plus a low-variance major FX fill-pace helper (`>= 14` clean fills, `100%` `mf1.<commit8>.<n>` tagged) and triple-lock protection on the `mf1:` `BTC-USD` bind order.
+3. **Tight-Spread Liquid G10 Majors (`<= 1.8 bps`) & Anti-Whipsaw Execution (`src/signals.mjs`, `src/risk.mjs`)**
+   - Trades at most **`3` concurrent pairs** from the 5 deepest G10 majors (`EUR-USD`, `GBP-USD`, `AUD-USD`, `USD-JPY`, `USD-CAD`), requiring live spread **`<= 1.8 bps`**, Kaufman Efficiency **`ER >= 0.34`**, aligned `15m` + `1h` EMAs, a **`45m` per-pair anti-whipsaw cooldown** after any close or trim, and a **`25%` relative notional deadband** (`>= max($1,800, 0.25 * |targetUsd|)`).
+   - Caps **total gross FX exposure at `<= 28%` (`$28,000`, `>= 72%` USD cash reserve)**, **`<= 10%` (`$10,000`) per pair**, and **net directional USD exposure at `<= 18%` (`$18,000`)**.
+   - Anchors `dayOpenEquity` to `17:00 America/New_York` with a **`-0.14%` (`-$140`) daily hard stop** and a **3-tier early profit-lock ratchet** (`+0.08% -> +0.035%`, `+0.18% -> +0.10%`, `+0.35% -> +0.22%`), calibrated `$1,900` (`$1,600–$2,200`) slice pacing while `window_fills < 13`, `100%` `mf1.<commit8>.<n>` order tags, and triple-lock protection on the `mf1:` `BTC-USD` bind order.
 
 ## Run it
 

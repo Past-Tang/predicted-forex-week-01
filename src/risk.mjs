@@ -18,30 +18,34 @@
  *   8. Triple-lock protection never touching the `mf1:` BTC-USD resting bind order
  */
 
-import { parseFxSymbol } from './feeds.mjs';
+import { LIQUID_G10_MAJORS, parseFxSymbol, qtyToUsd, usdToRawQty } from './feeds.mjs';
 import { estimateNetCarryAnnualPct } from './signals.mjs';
 
 export const PROFIT_LOCK_TIERS = Object.freeze([
-  { trigger: 0.0012, lock: 0.0005, grossScale: 0.92 },
-  { trigger: 0.0025, lock: 0.0015, grossScale: 0.82 },
-  { trigger: 0.0048, lock: 0.0033, grossScale: 0.65 },
-  { trigger: 0.0085, lock: 0.0062, grossScale: 0.48 },
+  { trigger: 0.0008, lock: 0.00035, grossScale: 0.90 }, // +0.08% (+$80)  -> lock +0.035% (+$35)
+  { trigger: 0.0018, lock: 0.0010,  grossScale: 0.76 }, // +0.18% (+$180) -> lock +0.10%  (+$100)
+  { trigger: 0.0035, lock: 0.0022,  grossScale: 0.56 }, // +0.35% (+$350) -> lock +0.22%  (+$220)
 ]);
 
 export const DEFAULT_RISK_CONFIG = Object.freeze({
-  maxGrossLeverage: 0.85,
-  maxPairEquityFrac: 0.22,
-  maxConcurrentPairs: 4,
-  maxNetUsdBetaFrac: 0.35,
-  maxSingleCurrencyFrac: 0.36,    // prevents piling >36% equity into a single non-USD G10 currency
-  maxOrderSliceUsd: 8_000,
-  minRebalanceDeltaFrac: 0.014,
-  flipCooldownMs: 20 * 60 * 1000, // 20 minutes
-  dailyHardStopReturn: -0.0024,   // -0.24%
-  positionLossTrimFrac: -0.0014,  // -0.14% equity unrealized loss early-cut when conviction fades
-  targetWindowFills: 14,          // safely above min_fills >= 10
-  paceProbeNotionalUsd: 350,      // $350 (~0.35% equity) low-variance major FX scout fill
-  paceProbeCooldownMs: 25 * 60 * 1000,
+  maxGrossLeverage: 0.28,           // <= 28% gross ($28,000, >= 72% USD cash reserve!)
+  maxPairEquityFrac: 0.10,          // <= 10% equity ($10,000) per pair
+  maxConcurrentPairs: 3,            // <= 3 concurrent liquid G10 major pairs
+  maxNetUsdBetaFrac: 0.18,          // <= 18% net directional USD exposure ($18,000)
+  maxSingleCurrencyFrac: 0.20,      // <= 20% single non-USD G10 currency concentration
+  maxOrderSliceUsd: 8_000,          // <= $8,000 normal slice once window_fills >= 13
+  pacedEntrySliceUsd: 1_900,        // $1,900 ($1,600-$2,200) calibrated pacing while window_fills < 13
+  pacedFillCutoff: 13,              // switch from $1.9k paced slices to full slices at 13 fills
+  minRebalanceAbsUsd: 1_800,        // >= $1,800 absolute floor before any trim/add
+  relativeDeadbandFrac: 0.25,       // >= 25% of |targetUsd| deadband (eliminates rebalance ping-pong!)
+  antiWhipsawCooldownMs: 45 * 60 * 1000, // 45m per-pair cooldown after ANY close or trim
+  flipCooldownMs: 45 * 60 * 1000,        // 45m flip cooldown
+  dailyHardStopReturn: -0.0014,     // -0.14% (-$140) 17:00 NY split stop -> 100% cash until next 17:21 NY
+  offPrimeHoldMinReturn: 0.0008,    // > +0.08% unrealized return required to keep holding outside 07:00Z-19:30Z
+  positionLossTrimFrac: -0.0009,    // -0.09% equity drag early cut if conviction fades
+  targetWindowFills: 13,
+  paceProbeNotionalUsd: 1_750,      // $1,750 calibrated slice if behind pace during 07:00Z-19:30Z
+  paceProbeCooldownMs: 45 * 60 * 1000,
 });
 
 const RACE_TAG_RE = /^mf1\.[0-9a-f]{8}\.[0-9]+$/;
@@ -128,6 +132,16 @@ export function formatInstrumentQty(rawQty, qtyIncrement = '1', minQty = '1') {
   const flooredBig = (rawBig / stepBig) * stepBig;
   if (flooredBig < minBig || flooredBig <= 0n) return null;
   return formatScaledBigInt(flooredBig, decimals);
+}
+
+/**
+ * Converts a target USD amount into a strictly formatted instrument `qty` string (`qty_increment` / `min_qty`).
+ * Across XXX-USD, USD-YYY (`1 qty = $1.00`), and cross pairs (`EUR-GBP`, `EUR-JPY`),
+ * `qtyToUsd(symbol, Number(usdToQty(symbol, usd, ...)), mid, usdRates) === usd` within rounding step.
+ */
+export function usdToQty(symbol, usdAmount, midPrice, usdRates = null, qtyIncrement = '1', minQty = '1') {
+  const rawQty = usdToRawQty(symbol, usdAmount, midPrice, usdRates);
+  return formatInstrumentQty(rawQty, qtyIncrement, minQty);
 }
 
 /**
@@ -336,6 +350,7 @@ export function planCycleExecution({
 }) {
   const cfg = { ...DEFAULT_RISK_CONFIG, ...config };
   botState.flipCooldownUntil = botState.flipCooldownUntil || {};
+  botState.pairCooldownUntil = botState.pairCooldownUntil || {};
   botState.lastHeldSide = botState.lastHeldSide || {};
   botState.venuePenaltyUntil = botState.venuePenaltyUntil || {};
 
@@ -413,10 +428,29 @@ export function planCycleExecution({
       const existingPos = heldSymbol ? positions.get(heldSymbol) : null;
       const existingSign = existingPos ? Math.sign(existingPos.qty) : 0;
       const alignedHold = existingSign !== 0 && existingSign === chosenSig.direction;
+      const inPairCooldown = (botState.pairCooldownUntil[pair] || 0) > nowMs;
 
-      // Hysteresis: keep holding an open aligned position slightly below fresh-entry bar unless signal decayed
+      // Off-prime Asian / late-NY guard (outside 07:00Z-19:30Z): ZERO new entries;
+      // hold an existing position ONLY when unrealized profit > +0.08% on notional and direction remains aligned!
+      if (session.offPrimeManageOnly) {
+        if (!alignedHold) continue;
+        const posUsdAbs = Math.abs(
+          qtyToUsd(chosenSig.symbol, existingPos.qty, chosenSig.mid, marketSnapshot.usdRates, existingPos.marketValue),
+        );
+        const unr = Number(existingPos.unrealizedPnl);
+        const posRet = Number.isFinite(unr) && posUsdAbs > 0 ? unr / posUsdAbs : 0;
+        if (!(posRet > cfg.offPrimeHoldMinReturn)) {
+          continue;
+        }
+      }
+
+      // During 45m anti-whipsaw cooldown, never select a flat pair for fresh entry
+      if (!alignedHold && inPairCooldown) continue;
+
+      // Hysteresis: keep holding an open aligned trend (do not dump a winning breakout just because RSI > 72;
+      // RSI exhaustion blocks chasing fresh entries, while open aligned trends ride until momentum decays!)
       const qualifies = alignedHold
-        ? (chosenSig.holdSpreadOk && chosenSig.conviction >= 0.18 && !chosenSig.rsiExhausted)
+        ? (chosenSig.holdSpreadOk && chosenSig.conviction >= 0.18)
         : (session.allowNewEntries && chosenSig.entryEligible);
 
       if (!qualifies) continue;
@@ -471,20 +505,57 @@ export function planCycleExecution({
       adj.get(quote).add(base);
     }
 
-    for (const { sig, volFloor } of selected) {
-      // Smooth conviction + inverse-vol sizing capped at 22% equity per pair
-      const convictionScale = Math.min(1.0, Math.max(0.32, sig.conviction / 1.15));
-      const volScale = Math.min(1.10, Math.max(0.50, 0.0011 / volFloor));
-      const frac = Math.min(
-        cfg.maxPairEquityFrac,
-        cfg.maxPairEquityFrac * convictionScale * volScale * splitStatus.activeGrossScale,
-      );
-      rawTargets.set(sig.symbol, sig.direction * frac * equity);
+    // Allocate target notional preserving ALREADY-OPEN aligned positions first so a flickering 3rd pair
+    // NEVER forces cross-pair cascade trims on existing healthy positions!
+    const effectiveMaxGrossUsd = cfg.maxGrossLeverage * splitStatus.activeGrossScale * equity;
+    const maxUsdBetaUsd = cfg.maxNetUsdBetaFrac * equity;
+    let usedGrossUsd = 0;
+    let usedUsdBeta = 0;
+
+    const orderedSelected = [
+      ...selected.filter((c) => openSymbolByPair.get(c.sig.pair) === c.sig.symbol),
+      ...selected.filter((c) => openSymbolByPair.get(c.sig.pair) !== c.sig.symbol),
+    ];
+
+    for (const { sig } of orderedSelected) {
+      const heldPos = positions.get(sig.symbol);
+      const heldSignedUsd = heldPos
+        ? qtyToUsd(sig.symbol, heldPos.qty, sig.mid, marketSnapshot.usdRates, heldPos.marketValue)
+        : 0;
+      const isAlignedHeld = heldPos && Math.sign(heldPos.qty) === sig.direction;
+
+      // Discrete two-tier target sizing (8.8% standard / 10.0% high conviction)
+      const tierFrac = sig.conviction >= 0.72 ? cfg.maxPairEquityFrac : cfg.maxPairEquityFrac * 0.88;
+      let desiredAbsUsd = Math.min(cfg.maxPairEquityFrac * equity, tierFrac * splitStatus.activeGrossScale * equity);
+      if (isAlignedHeld && Math.abs(heldSignedUsd) > 0) {
+        // Keep stable target anchored near existing healthy size if already built within cap
+        desiredAbsUsd = Math.min(cfg.maxPairEquityFrac * equity, Math.max(desiredAbsUsd, Math.abs(heldSignedUsd)));
+      }
+
+      const remGross = Math.max(0, effectiveMaxGrossUsd - usedGrossUsd);
+      desiredAbsUsd = Math.min(desiredAbsUsd, remGross);
+
+      const unitBetaSign = computePositionUsdBeta(sig.symbol, sig.direction); // +1, -1, or 0
+      if (unitBetaSign > 0) {
+        const maxAddPosBeta = Math.max(0, maxUsdBetaUsd - usedUsdBeta);
+        desiredAbsUsd = Math.min(desiredAbsUsd, maxAddPosBeta);
+      } else if (unitBetaSign < 0) {
+        const maxAddNegBeta = Math.max(0, maxUsdBetaUsd + usedUsdBeta);
+        desiredAbsUsd = Math.min(desiredAbsUsd, maxAddNegBeta);
+      }
+
+      if (!isAlignedHeld && desiredAbsUsd < cfg.minRebalanceAbsUsd) {
+        continue;
+      }
+      if (desiredAbsUsd <= 0) continue;
+
+      const signedTarget = sig.direction * desiredAbsUsd;
+      rawTargets.set(sig.symbol, signedTarget);
+      usedGrossUsd += desiredAbsUsd;
+      usedUsdBeta += computePositionUsdBeta(sig.symbol, signedTarget);
     }
 
-    // `min_fills >= 10` Pace Helper (`>= 14` target clean major FX fills across 5 FX days):
-    // If behind cumulative fill schedule and no full signal fired during active trading,
-    // deploy a low-variance $350 scout position on the tightest-spread major (EUR-USD / GBP-USD).
+    // Calibrated Prime-Session Pace Helper (ONLY while windowFills < 13 AND inside 07:00Z-19:30Z Prime London/NY window):
     const windowFills = Number(botState.windowFills || 0);
     const requiredFills = computeRequiredPaceFills(
       session.splitIndex || 1,
@@ -497,14 +568,17 @@ export function planCycleExecution({
       rawTargets.size === 0 &&
       openFxPositions.length === 0 &&
       session.allowNewEntries &&
+      !session.offPrimeManageOnly &&
       !session.flattenTripleSwap &&
+      windowFills < cfg.pacedFillCutoff &&
       windowFills < Math.max(2, requiredFills) &&
       paceReady
     ) {
-      const scoutMajors = ['EUR-USD', 'GBP-USD', 'AUD-USD', 'USD-CAD']
+      const scoutMajors = LIQUID_G10_MAJORS
+        .filter((p) => (botState.pairCooldownUntil[p] || 0) <= nowMs)
         .map((p) => signalReport.bestSignalByPair.get(p))
         .filter((s) => {
-          if (!s || s.spreadBps > 2.5) return false;
+          if (!s || s.spreadBps > 1.8 || !s.emaAligned) return false;
           const inst = instrumentsMap.get(s.symbol);
           return Boolean(inst && inst.status === 'active' && !inst.close_only && (dryRun || inst.tradable !== false));
         })
@@ -512,7 +586,7 @@ export function planCycleExecution({
 
       if (scoutMajors.length > 0) {
         const scout = scoutMajors[0];
-        rawTargets.set(scout.symbol, scout.direction * Math.min(cfg.paceProbeNotionalUsd, equity * 0.005));
+        rawTargets.set(scout.symbol, scout.direction * Math.min(cfg.paceProbeNotionalUsd, equity * 0.022));
         botState.pendingPaceProbe = true;
       }
     }
@@ -629,16 +703,34 @@ export function planCycleExecution({
       continue;
     }
 
-    const currentSignedUsd = heldQty * unitUsd;
+    const currentSignedUsd = qtyToUsd(symbol, heldQty, snap?.mid, marketSnapshot.usdRates, pos.marketValue);
+    const effectiveUnitUsd = heldSign !== 0 && Math.abs(currentSignedUsd) > 0
+      ? Math.abs(currentSignedUsd) / absHeldQty
+      : unitUsd;
+
+    // Never add to an open position during off-prime Asian hours or inside an active 45m anti-whipsaw cooldown!
+    const inPairCooldown = (botState.pairCooldownUntil[parsed.pair] || 0) > nowMs;
+    if (heldSign !== 0 && Math.sign(targetUsd) === heldSign && Math.abs(targetUsd) > Math.abs(currentSignedUsd)) {
+      if (session.offPrimeManageOnly || !session.allowNewEntries || inPairCooldown) {
+        targetUsd = currentSignedUsd;
+        targetsBySymbol.set(symbol, targetUsd);
+      }
+    }
+    if (heldSign === 0 && targetUsd !== 0 && inPairCooldown) {
+      targetUsd = 0;
+      targetsBySymbol.delete(symbol);
+      continue;
+    }
+
     const deltaUsd = targetUsd - currentSignedUsd;
     const isClosingToZero = targetUsd === 0 && heldSign !== 0;
     const isReducing = heldSign !== 0 && Math.sign(deltaUsd) === -heldSign && Math.abs(targetUsd) < Math.abs(currentSignedUsd);
 
-    // Minimum rebalance threshold to prevent spread churn (bypassed when closing to 0 or pace-probing)
-    const minDeltaUsd = botState.pendingPaceProbe
-      ? 100
-      : Math.max(1_000, cfg.minRebalanceDeltaFrac * equity);
-    if (!isClosingToZero && Math.abs(deltaUsd) < minDeltaUsd) {
+    // 25% relative notional deadband + $1,800 floor before any trim or add (eliminates ping-pong completely!)
+    const deadbandUsd = botState.pendingPaceProbe
+      ? 500
+      : Math.max(cfg.minRebalanceAbsUsd, cfg.relativeDeadbandFrac * Math.abs(targetUsd));
+    if (!isClosingToZero && Math.abs(deltaUsd) < deadbandUsd) {
       continue;
     }
 
@@ -648,18 +740,29 @@ export function planCycleExecution({
 
     if (isClosingToZero) {
       const closeSide = heldSign > 0 ? 'sell' : 'buy';
-      const totalHeldUsd = absHeldQty * unitUsd;
       const urgentReason = urgentFlattenAll
         ? (splitStatus.dayHaltReason || session.reason)
-        : (session.flattenTripleSwap ? 'wednesday_3x_swap_flatten' : 'signal_exit_or_flip_close');
+        : (session.flattenTripleSwap
+            ? 'wednesday_3x_swap_flatten'
+            : (session.offPrimeManageOnly ? 'off_prime_asian_flatten' : 'signal_exit_or_flip_close'));
+
+      // Stamp 45m per-pair anti-whipsaw cooldown on ANY close!
+      botState.pairCooldownUntil[parsed.pair] = Math.max(
+        Number(botState.pairCooldownUntil[parsed.pair] || 0),
+        nowMs + cfg.antiWhipsawCooldownMs,
+      );
+      botState.flipCooldownUntil[parsed.pair] = Math.max(
+        Number(botState.flipCooldownUntil[parsed.pair] || 0),
+        nowMs + cfg.flipCooldownMs,
+      );
 
       // Slice closes to <= $8,000 per order! If urgentFlattenAll or Wednesday 3x swap flatten,
       // emit all sequential <= $8,000 slices for this cycle so the position reaches 0 immediately.
-      const maxSlicesThisCycle = (urgentFlattenAll || session.flattenTripleSwap) ? 4 : 1;
+      const maxSlicesThisCycle = (urgentFlattenAll || session.flattenTripleSwap || session.offPrimeManageOnly) ? 4 : 1;
       let remQty = absHeldQty;
 
       for (let sIdx = 0; sIdx < maxSlicesThisCycle && remQty > 0; sIdx += 1) {
-        const remUsd = remQty * unitUsd;
+        const remUsd = remQty * effectiveUnitUsd;
         if (remUsd <= cfg.maxOrderSliceUsd * 1.02 || sIdx === maxSlicesThisCycle - 1 && remUsd <= cfg.maxOrderSliceUsd * 1.15) {
           // Final slice closes exact remaining position
           const exactQty = sIdx === 0 ? absHeldQtyText : (formatInstrumentQty(remQty, qtyIncrement, minQty) ?? String(remQty));
@@ -676,7 +779,7 @@ export function planCycleExecution({
           });
           remQty = 0;
         } else {
-          let rawSliceQty = cfg.maxOrderSliceUsd / unitUsd;
+          let rawSliceQty = usdToRawQty(symbol, cfg.maxOrderSliceUsd, snap?.mid, marketSnapshot.usdRates);
           // Ensure remaining position doesn't fall into (0, min_qty) dust unless venue auto-sweeps
           if (remQty - rawSliceQty > 0 && remQty - rawSliceQty < minQtyNum) {
             rawSliceQty = Math.max(minQtyNum, remQty - minQtyNum);
@@ -689,7 +792,7 @@ export function planCycleExecution({
             pair: parsed.pair,
             side: closeSide,
             qty: formatted,
-            estimatedUsd: sliceQtyNum * unitUsd,
+            estimatedUsd: sliceQtyNum * effectiveUnitUsd,
             isReduce: true,
             isFullCloseFinalSlice: false,
             urgentFlatten: urgentFlattenAll || session.flattenTripleSwap,
@@ -701,15 +804,22 @@ export function planCycleExecution({
       continue;
     }
 
-    // Partial reduce OR opening / adding slice (strictly <= $8,000 USD and <= 20% equity per order)
-    const effectiveSliceCapUsd = isReducing
-      ? cfg.maxOrderSliceUsd
+    // Calibrated $1,600-$2,200 ($1,900) slice pacing ONLY while windowFills < 13 on opens/adds;
+    // full slices (<= $8,000) once windowFills >= 13 or on any reduce.
+    const currentWindowFills = Number(botState.windowFills || 0);
+    const entryCapUsd = currentWindowFills < cfg.pacedFillCutoff
+      ? cfg.pacedEntrySliceUsd
       : Math.min(cfg.maxOrderSliceUsd, equity * 0.20);
+    const effectiveSliceCapUsd = isReducing ? cfg.maxOrderSliceUsd : entryCapUsd;
     const sliceUsd = Math.min(effectiveSliceCapUsd, Math.abs(deltaUsd));
-    let rawSliceQty = sliceUsd / unitUsd;
+    let rawSliceQty = sliceUsd / effectiveUnitUsd;
 
     if (isReducing) {
-      // Never overshoot flat on a partial trim!
+      // Stamp 45m anti-whipsaw cooldown on ANY trim so the bot can NEVER buy right back on the next cycle!
+      botState.pairCooldownUntil[parsed.pair] = Math.max(
+        Number(botState.pairCooldownUntil[parsed.pair] || 0),
+        nowMs + cfg.antiWhipsawCooldownMs,
+      );
       rawSliceQty = Math.min(absHeldQty, rawSliceQty);
       if (absHeldQty - rawSliceQty > 0 && absHeldQty - rawSliceQty < minQtyNum) {
         if (absHeldQty > minQtyNum * 2) {
@@ -734,7 +844,7 @@ export function planCycleExecution({
       pair: parsed.pair,
       side,
       qty: formattedQty,
-      estimatedUsd: Number(formattedQty) * unitUsd,
+      estimatedUsd: Number(formattedQty) * effectiveUnitUsd,
       isReduce: isReducing,
       isFullCloseFinalSlice: false,
       urgentFlatten: false,

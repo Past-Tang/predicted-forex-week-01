@@ -14,6 +14,15 @@
 
 export const CORE_G10_CURRENCIES = Object.freeze(['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF']);
 
+/** Tightest liquid G10 major pairs traded by Meridian London-NY FX (v2). */
+export const LIQUID_G10_MAJORS = Object.freeze([
+  'EUR-USD',
+  'GBP-USD',
+  'AUD-USD',
+  'USD-JPY',
+  'USD-CAD',
+]);
+
 export const DEFAULT_G10_PAIRS = Object.freeze([
   'EUR-USD',
   'GBP-USD',
@@ -152,6 +161,37 @@ export function unitValueUsd(symbol, price, usdRates = null) {
     return price * quoteUsd;
   }
   throw new Error(`Cannot resolve USD notional conversion for cross pair ${symbol} (${base}/${quote})`);
+}
+
+/** Alias for `unitValueUsd`: exact USD value of `1` base-currency unit across XXX-USD, USD-YYY, and crosses. */
+export const pairUsdPerUnit = unitValueUsd;
+
+/** Converts a signed base-currency `qty` into signed USD notional, preferring venue `market_value` when consistent. */
+export function qtyToUsd(symbol, signedQty, midPrice, usdRates = null, venueMarketValue = null) {
+  const q = Number(signedQty || 0);
+  if (!Number.isFinite(q) || q === 0) return 0;
+  const unitUsd = pairUsdPerUnit(symbol, midPrice, usdRates);
+  const computedUsd = q * unitUsd;
+  const mv = Number(venueMarketValue);
+  if (
+    venueMarketValue !== null &&
+    venueMarketValue !== undefined &&
+    Number.isFinite(mv) &&
+    Math.abs(mv) > 0 &&
+    Math.sign(mv) === Math.sign(q)
+  ) {
+    const relDiff = Math.abs(mv - computedUsd) / Math.max(1, Math.abs(computedUsd));
+    if (relDiff <= 0.03) return mv;
+  }
+  return computedUsd;
+}
+
+/** Converts a positive target USD notional into base-currency `qty` (`usdAmount / pairUsdPerUnit`). */
+export function usdToRawQty(symbol, usdAmount, midPrice, usdRates = null) {
+  const usd = Math.abs(Number(usdAmount || 0));
+  if (!Number.isFinite(usd) || usd <= 0) return 0;
+  const unitUsd = pairUsdPerUnit(symbol, midPrice, usdRates);
+  return usd / unitUsd;
 }
 
 async function defaultFetchJson(url, timeoutMs = 15_000) {
@@ -361,18 +401,27 @@ export function computeTriangularDislocationBps(quotesByPair) {
   return Number(maxBps.toFixed(3));
 }
 
-function updateLiveTipBar(bars, liveMid, nowMs) {
-  if (!Array.isArray(bars) || bars.length === 0 || !Number.isFinite(liveMid) || liveMid <= 0) {
-    return bars;
+/**
+ * Keep OHLC bars stable across intra-candle 45s polls so EMA/ER/ATR never jitter tick-by-tick;
+ * only append a new bar if `nowMs` has advanced by a full bar interval beyond the cached tip.
+ */
+function stabilizeOhlcBars(bars, liveMid, nowMs, intervalMs) {
+  if (!Array.isArray(bars) || bars.length === 0) return bars;
+  const last = bars[bars.length - 1];
+  if (!Number.isFinite(liveMid) || liveMid <= 0) return bars;
+  if (Number.isFinite(last.t) && nowMs - last.t >= intervalMs * 1.5) {
+    const cloned = bars.slice(-(TARGET_BAR_COUNT - 1));
+    cloned.push({
+      t: nowMs,
+      open: last.close,
+      high: Math.max(last.close, liveMid),
+      low: Math.min(last.close, liveMid),
+      close: liveMid,
+      volume: 0,
+    });
+    return cloned;
   }
-  const cloned = bars.slice();
-  const last = { ...cloned[cloned.length - 1] };
-  last.close = liveMid;
-  last.high = Math.max(last.high, liveMid);
-  last.low = Math.min(last.low, liveMid);
-  last.updatedAt = nowMs;
-  cloned[cloned.length - 1] = last;
-  return cloned;
+  return bars;
 }
 
 /**
@@ -581,7 +630,9 @@ export class FxFeedManager {
         // .MASSIVE_FX executes against Massive FX interbank feed
         const isMajor = base === 'USD' || quote === 'USD';
         const isG10 = CORE_G10_CURRENCIES.includes(base) && CORE_G10_CURRENCIES.includes(quote);
-        if (kt && kt.spreadBps <= 3.5) {
+        const utcHr = new Date(nowMs).getUTCHours();
+        const inLiquidHours = utcHr >= 7 && utcHr < 20;
+        if (kt && kt.spreadBps <= 1.8) {
           mid = symRef ?? kt.mid;
           bid = kt.bid;
           ask = kt.ask;
@@ -591,8 +642,8 @@ export class FxFeedManager {
           bars1h = kraken1h.get(pair) || yh1h?.bars || [];
         } else if (yh15?.mid > 0) {
           mid = symRef ?? yh15.mid;
-          // Conservative interbank FX spread estimate when using Yahoo chart mid
-          spreadBps = !isG10 ? 4.8 : (isMajor ? 1.6 : 2.3);
+          // Interbank FX spread estimate: ~1.3 bps for G10 majors during London/NY hours, wider off-hours
+          spreadBps = !isG10 ? 4.8 : (isMajor ? (inLiquidHours ? 1.3 : 2.2) : (inLiquidHours ? 2.1 : 2.9));
           const half = (mid * spreadBps) / 20_000;
           bid = mid - half;
           ask = mid + half;
@@ -622,8 +673,8 @@ export class FxFeedManager {
         if (syn1h.length >= 18) bars1h = syn1h;
       }
 
-      bars15m = updateLiveTipBar(bars15m, mid, nowMs);
-      bars1h = updateLiveTipBar(bars1h, mid, nowMs);
+      bars15m = stabilizeOhlcBars(bars15m, mid, nowMs, 15 * 60_000);
+      bars1h = stabilizeOhlcBars(bars1h, mid, nowMs, 60 * 60_000);
 
       let usdUnit = null;
       try {

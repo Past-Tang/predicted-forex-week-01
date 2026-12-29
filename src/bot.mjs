@@ -17,7 +17,7 @@ import { pathToFileURL } from 'node:url';
 
 import { describeSessionTransition, evaluateFxSession } from './calendar.mjs';
 import { DEFAULT_G10_PAIRS, FxFeedManager } from './feeds.mjs';
-import { assertSafeFxRaceOrder, planCycleExecution } from './risk.mjs';
+import { assertSafeFxRaceOrder, formatInstrumentQty, planCycleExecution } from './risk.mjs';
 import { evaluateG10Signals } from './signals.mjs';
 
 const COMMIT8_RE = /^[0-9a-f]{8}$/i;
@@ -49,6 +49,7 @@ export function loadBotState(stateFile) {
     ordersSubmitted: 0,
     lastPaceProbeAt: 0,
     flipCooldownUntil: {},
+    pairCooldownUntil: {},
     lastHeldSide: {},
     venuePenaltyUntil: {},
   };
@@ -60,6 +61,7 @@ export function loadBotState(stateFile) {
       ...parsed,
       seq: Math.max(fallback.seq, Number(parsed.seq || 0)),
       flipCooldownUntil: parsed.flipCooldownUntil || {},
+      pairCooldownUntil: parsed.pairCooldownUntil || {},
       lastHeldSide: parsed.lastHeldSide || {},
       venuePenaltyUntil: parsed.venuePenaltyUntil || {},
     };
@@ -87,6 +89,7 @@ export function saveBotState(stateFile, botState) {
     ordersSubmitted: botState.ordersSubmitted,
     lastPaceProbeAt: botState.lastPaceProbeAt,
     flipCooldownUntil: botState.flipCooldownUntil || {},
+    pairCooldownUntil: botState.pairCooldownUntil || {},
     lastHeldSide: botState.lastHeldSide || {},
     venuePenaltyUntil: botState.venuePenaltyUntil || {},
   };
@@ -270,8 +273,10 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
         asset_class: p.asset_class || 'fx',
         qty: Number(p.qty ?? 0),
         qtyText: String(p.qty ?? '0'),
-        marketValue: Number(p.market_value ?? 0),
-        unrealizedPnl: Number(p.unrealized_pnl ?? 0),
+        avgCost: Number(p.avg_cost ?? 0),
+        markPrice: Number(p.mark_price ?? 0),
+        marketValue: p.market_value !== undefined ? Number(p.market_value) : null,
+        unrealizedPnl: p.unrealized_pnl !== undefined ? Number(p.unrealized_pnl) : null,
       });
     }
 
@@ -339,19 +344,22 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
   ].filter(Boolean).join(' ');
   logger.log(summaryLine);
 
-  // In `--dry-run`, preview what an active-session portfolio would look like without EVER sending orders!
+  // In `--dry-run`, preview what a Prime London-NY (`07:00Z-19:30Z`) cycle would plan without EVER sending orders!
   let dryRunPreviewOrders = [];
   if (dryRun) {
-    const previewSession = effectiveSession.canSendOrders
+    const previewReady = effectiveSession.canSendOrders && effectiveSession.allowNewEntries && !effectiveSession.offPrimeManageOnly;
+    const previewSession = previewReady
       ? effectiveSession
       : {
           ...effectiveSession,
+          isPrimeSession: true,
           canSendOrders: true,
           allowNewEntries: true,
-          phase: 'DRY_RUN_ACTIVE_PREVIEW',
-          reason: 'dry_run_preview_ignoring_pre_open_blackout',
+          offPrimeManageOnly: false,
+          phase: 'DRY_RUN_PRIME_LONDON_NY_PREVIEW',
+          reason: 'dry_run_preview_prime_0700z_1930z',
         };
-    const previewPlan = effectiveSession.canSendOrders
+    const previewPlan = previewReady
       ? plan
       : planCycleExecution({
           session: previewSession,
@@ -360,7 +368,11 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
           instrumentsMap,
           marketSnapshot,
           signalReport,
-          botState: { ...botState, flipCooldownUntil: { ...botState.flipCooldownUntil } },
+          botState: {
+            ...botState,
+            flipCooldownUntil: { ...botState.flipCooldownUntil },
+            pairCooldownUntil: { ...(botState.pairCooldownUntil || {}) },
+          },
           nowMs,
           dryRun: true,
         });
@@ -415,9 +427,39 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
         `[LIVE ORDER] ${ord.side.toUpperCase()} qty=${ord.qty} ${ord.symbol} (~$${ord.estimatedUsd.toFixed(2)}) cid=${clientOrderId} id=${accepted?.order?.id ?? ''} status=${accepted?.order?.status ?? 'accepted'} filled=${accepted?.order?.filled_qty ?? '?'} reason=${ord.reason}`,
       );
     } catch (err) {
-      // Penalize venue for 15 minutes on order_refused / stale_quote / volume_cap so next cycle fails over cleanly
-      if (!ord.isReduce && (err.status === 422 || err.status === 503)) {
-        botState.venuePenaltyUntil[ord.symbol] = nowMs + 15 * 60 * 1000;
+      // Adaptive HTTP 422 `volume_cap` retry once with 88% of `details.max_qty` if >= $400; else 10m symbol backoff
+      const reason422 = err.payload?.details?.reason;
+      const maxQty422 = Number(err.payload?.details?.max_qty);
+      const inst = instrumentsMap.get(ord.symbol);
+      const unitUsd = marketSnapshot.quotesBySymbol.get(ord.symbol)?.unitValueUsd ?? 1;
+      if (err.status === 422 && reason422 === 'volume_cap' && maxQty422 > 0 && inst) {
+        const retryQty = formatInstrumentQty(maxQty422 * 0.88, inst.qty_increment, inst.min_qty);
+        if (retryQty && Number(retryQty) * unitUsd >= 400) {
+          botState.seq += 1;
+          const retryCid = `mf1.${commit8}.${botState.seq}`;
+          try {
+            const retryAcc = await submitTaggedFxOrder(
+              baseUrl,
+              apiKey,
+              { ...orderRequest, client_order_id: retryCid, qty: retryQty },
+              fetchFn,
+            );
+            liveOrdersSent += 1;
+            botState.ordersSubmitted = Number(botState.ordersSubmitted || 0) + 1;
+            if (Number(retryAcc?.order?.filled_qty ?? 0) > 0 || retryAcc?.order?.status === 'filled') {
+              botState.windowFills = Number(botState.windowFills || 0) + 1;
+            }
+            logger.log(
+              `[LIVE ORDER RETRY] ${ord.side.toUpperCase()} qty=${retryQty} ${ord.symbol} cid=${retryCid} status=${retryAcc?.order?.status ?? 'accepted'}`,
+            );
+            continue;
+          } catch {
+            // Fall through to symbol backoff
+          }
+        }
+      }
+      if (err.status === 422 || err.status === 503) {
+        botState.venuePenaltyUntil[ord.symbol] = nowMs + 10 * 60 * 1000;
       }
       logger.error(`[ORDER REFUSED] ${ord.symbol} cid=${clientOrderId}: ${err.message}`);
     }
@@ -434,17 +476,32 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
   };
 }
 
+function resolveRuntimeApiKey() {
+  const direct = process.env.CT_API_KEY?.trim();
+  if (direct) return direct;
+  const vaultFile = process.env.PREDICTED_VAULT_FILE?.trim();
+  if (vaultFile && existsSync(vaultFile)) {
+    try {
+      const doc = JSON.parse(readFileSync(vaultFile, 'utf8'));
+      return String(doc?.api_key || '').trim();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
 async function main() {
   const flags = parseCliFlags();
   const baseUrl =
     process.env.PREDICTED_API_URL?.trim() ||
     process.env.CT_API_URL?.trim() ||
     'https://api.predicted.gg';
-  const apiKey = process.env.CT_API_KEY?.trim() || '';
+  const apiKey = resolveRuntimeApiKey();
   const rawCommit8 = (process.env.RACE_COMMIT8?.trim() || (flags.dryRun ? '00000000' : '')).toLowerCase();
 
   if (!flags.dryRun && !apiKey) {
-    throw new Error('Missing required environment variable CT_API_KEY');
+    throw new Error('Missing required CT_API_KEY (or PREDICTED_VAULT_FILE)');
   }
   if (!COMMIT8_RE.test(rawCommit8)) {
     throw new Error('RACE_COMMIT8 must be 8 hexadecimal characters from your submitted commit SHA');
@@ -477,14 +534,14 @@ async function main() {
         // Ignore shutdown write errors
       }
     }
-    console.log(`[meridian-g10-macro] received ${sigName}, state flushed cleanly.`);
+    console.log(`[meridian-london-ny-fx] received ${sigName}, state flushed cleanly.`);
     process.exit(0);
   };
   process.once('SIGINT', () => onSignal('SIGINT'));
   process.once('SIGTERM', () => onSignal('SIGTERM'));
 
   console.log(
-    `[meridian-g10-macro] starting (mode=${flags.dryRun ? 'DRY_RUN' : 'LIVE'}, commit8=${rawCommit8}, pollSec=${pollSec}, stateFile=${stateFile})`,
+    `[meridian-london-ny-fx] starting (mode=${flags.dryRun ? 'DRY_RUN' : 'LIVE'}, commit8=${rawCommit8}, pollSec=${pollSec}, stateFile=${stateFile})`,
   );
 
   while (!stopping) {
@@ -504,7 +561,7 @@ const isDirectRun =
 
 if (isDirectRun) {
   main().catch((err) => {
-    console.error(`[meridian-g10-macro] fatal: ${err.message}`);
+    console.error(`[meridian-london-ny-fx] fatal: ${err.message}`);
     process.exit(1);
   });
 }
