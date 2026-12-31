@@ -287,6 +287,23 @@ export function evaluateDailySplitRisk(dayState, fxDayKey, equity, config = {}) 
     dayState.dayPeakReturn = dayReturn;
   }
 
+  // Auto-clear any legacy v2 micro-lock (< +1.10% peak) or legacy -0.14% halt (> -0.85% v3 stop) on hot-swap!
+  if (dayState.dayPeakReturn < cfg.dailyProfitArmTrigger && dayState.dayLockedFloorReturn !== null) {
+    dayState.dayLockedFloorReturn = null;
+    if (dayState.dayHalted && dayReturn > cfg.dailyHardStopReturn) {
+      dayState.dayHalted = false;
+      dayState.dayHaltReason = null;
+    }
+  } else if (
+    dayState.dayHalted &&
+    dayState.dayLockedFloorReturn === null &&
+    dayReturn > cfg.dailyHardStopReturn &&
+    String(dayState.dayHaltReason || '').includes('-0.14%')
+  ) {
+    dayState.dayHalted = false;
+    dayState.dayHaltReason = null;
+  }
+
   let candidateFloor = null;
   if (dayState.dayPeakReturn >= cfg.dailyTrailStartTrigger) {
     candidateFloor = Math.max(cfg.dailyProfitInitialLock, dayState.dayPeakReturn - cfg.dailyTrailGap);

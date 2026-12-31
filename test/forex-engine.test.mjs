@@ -254,6 +254,19 @@ test('17:00 NY v3.0 high-scale uncapped daily trailing ratchet (+1.10%->+0.65%, 
   s = evaluateDailySplitRisk(state, '2027-01-04', 102_000 * (1 - 0.0086));
   assert.equal(s.dayHalted, true);
   assert.match(s.dayHaltReason, /daily_hard_stop_hit/);
+
+  // Legacy v2 micro-lock (+0.10% peak -> +0.035% lock) auto-clears cleanly on v3.0 hot-swap!
+  const legacyV2State = {
+    dayKey: '2026-12-31',
+    dayOpenEquity: 99_930.45,
+    dayPeakReturn: 0.0010,
+    dayLockedFloorReturn: 0.00035,
+    dayHalted: true,
+    dayHaltReason: 'profit_lock_ratchet_hit',
+  };
+  const cleared = evaluateDailySplitRisk(legacyV2State, '2026-12-31', 99_930.45);
+  assert.equal(cleared.dayLockedFloorReturn, null);
+  assert.equal(cleared.dayHalted, false);
 });
 
 test('v3.0 1.50x-1.88x conviction leaders, USD-correlation guard (no Long-USD vs Short-USD cancel), & 45m cooldown', () => {
