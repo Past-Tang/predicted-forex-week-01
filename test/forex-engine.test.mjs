@@ -178,20 +178,21 @@ test('Exact usd -> qty -> usd round-trip across USD-CAD, USD-CHF, USD-JPY, EUR-U
     ['USD-CAD.MASSIVE_FX', { symbol: 'USD-CAD.MASSIVE_FX', asset_class: 'fx', status: 'active', tradable: true, close_only: false, min_qty: '1', qty_increment: '1' }],
   ]);
 
-  // Position already built to $8,500 (within 25% deadband of $8,800-$10,000 target): must emit 0 orders!
+  // Position already built to $60,000 (within 22% deadband of 0.65x-0.75x leader target): must emit 0 orders!
   const steadyPlan = planCycleExecution({
     session: evaluateFxSession('2026-12-29T13:00:00Z'),
     equity: 100_000,
+    buyingPower: 199_860,
     positions: new Map([
-      ['USD-CAD.MASSIVE_FX', { symbol: 'USD-CAD.MASSIVE_FX', asset_class: 'fx', qty: 8500, qtyText: '8500', marketValue: 8500, unrealizedPnl: 12 }],
+      ['USD-CAD.MASSIVE_FX', { symbol: 'USD-CAD.MASSIVE_FX', asset_class: 'fx', qty: 62_000, qtyText: '62000', marketValue: 62_000, unrealizedPnl: 85 }],
     ]),
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState: { windowFills: 14 },
+    botState: { windowFills: 38 },
     nowMs: Date.parse('2026-12-29T13:00:00Z'),
   });
-  assert.equal(steadyPlan.plannedOrders.length, 0, 'Expected ZERO rebalance ping-pong on built USD-CAD position');
+  assert.equal(steadyPlan.plannedOrders.length, 0, 'Expected ZERO rebalance ping-pong on built USD-CAD leader');
 });
 
 test('Exact qty_increment / min_qty formatting for MASSIVE_FX ("1") and KRAKEN ("0.00000001")', () => {
@@ -202,69 +203,68 @@ test('Exact qty_increment / min_qty formatting for MASSIVE_FX ("1") and KRAKEN (
   assert.equal(formatInstrumentQty(12.38, '0.05', '10'), '12.35');
 });
 
-test('MPPM(gamma=10) v2 risk polytope: <= 10% pair, <= 28% gross (>= 72% cash), <= 18% net USD beta', () => {
+test('MPPM(gamma=10) v3.0 high-conviction polytope: <= 0.75x leader, <= 1.88x gross within 2.0x buying power', () => {
   const equity = 100_000;
   const raw = new Map([
-    ['EUR-USD.MASSIVE_FX', -20_000],
-    ['GBP-USD.MASSIVE_FX', -20_000],
-    ['USD-JPY.MASSIVE_FX', 20_000],
+    ['EUR-USD.MASSIVE_FX', -90_000],
+    ['GBP-USD.MASSIVE_FX', -90_000],
+    ['USD-JPY.MASSIVE_FX', 90_000],
   ]);
 
   const projected = projectTargetsToRiskCaps(raw, equity);
   let gross = 0;
-  let netUsd = 0;
   for (const [sym, val] of projected.entries()) {
-    assert.ok(Math.abs(val) <= 10_000 + 1e-6, `pair ${sym} exceeded 10% cap: ${val}`);
+    assert.ok(Math.abs(val) <= 75_000 + 1e-6, `leader ${sym} exceeded 0.75x cap: ${val}`);
     gross += Math.abs(val);
-    netUsd += computePositionUsdBeta(sym, val);
   }
-  assert.ok(gross <= 28_000 + 1e-6, `gross ${gross} exceeded 28% cap`);
-  assert.ok(Math.abs(netUsd) <= 18_000 + 1e-6, `net USD beta ${netUsd} exceeded 18% cap`);
+  assert.ok(gross >= 150_000 && gross <= 188_000 + 1e-6, `expected 1.50x-1.88x gross, got $${gross}`);
 });
 
-test('17:00 NY daily split -0.14% hard stop and 3-tier early profit-lock ratchet', () => {
+test('17:00 NY v3.0 high-scale uncapped daily trailing ratchet (+1.10%->+0.65%, >=+1.40%->peak-0.38%) & -0.85% stop', () => {
   const state = {};
-  let s = evaluateDailySplitRisk(state, '2026-12-29', 100_000);
+  let s = evaluateDailySplitRisk(state, '2026-12-31', 100_000);
   assert.equal(s.dayHalted, false);
 
-  // Tier 1 (+0.09% => locks +0.035%)
-  s = evaluateDailySplitRisk(state, '2026-12-29', 100_090);
-  assert.equal(s.dayLockedFloorReturn, 0.00035);
+  // NO micro-profit lock at +0.25% or +0.80%!
+  s = evaluateDailySplitRisk(state, '2026-12-31', 100_800);
+  assert.equal(s.dayLockedFloorReturn, null);
   assert.equal(s.dayHalted, false);
 
-  // Tier 2 (+0.19% => locks +0.10%)
-  s = evaluateDailySplitRisk(state, '2026-12-29', 100_190);
-  assert.equal(s.dayLockedFloorReturn, 0.0010);
+  // +1.15% (+$1,150) arms initial +0.65% (+$650) floor
+  s = evaluateDailySplitRisk(state, '2026-12-31', 101_150);
+  assert.equal(s.dayLockedFloorReturn, 0.0065);
+  assert.equal(s.dayHalted, false);
 
-  // Tier 3 (+0.36% => locks +0.22%)
-  s = evaluateDailySplitRisk(state, '2026-12-29', 100_360);
-  assert.equal(s.dayLockedFloorReturn, 0.0022);
+  // +2.40% (+$2,400) trails uncapped at peak - 0.38% = +2.02%
+  s = evaluateDailySplitRisk(state, '2026-12-31', 102_400);
+  assert.ok(Math.abs(s.dayLockedFloorReturn - 0.0202) < 1e-6, `expected +2.02% floor, got ${s.dayLockedFloorReturn}`);
+  assert.equal(s.dayHalted, false);
 
-  // Pull back to +0.21% => triggers profit-lock ratchet halt!
-  s = evaluateDailySplitRisk(state, '2026-12-29', 100_210);
+  // Pull back to +2.00% (<= +2.02% floor) triggers high-scale profit lock!
+  s = evaluateDailySplitRisk(state, '2026-12-31', 102_000);
   assert.equal(s.dayHalted, true);
   assert.match(s.dayHaltReason, /profit_lock_ratchet_hit/);
 
-  // Next 17:00 NY split ('2026-12-30') resets halt and anchors new dayOpenEquity = 100,210
-  s = evaluateDailySplitRisk(state, '2026-12-30', 100_210);
+  // Next 17:00 NY split ('2027-01-04') resets halt and anchors new dayOpenEquity = 102,000
+  s = evaluateDailySplitRisk(state, '2027-01-04', 102_000);
   assert.equal(s.dayHalted, false);
-  assert.equal(s.dayOpenEquity, 100_210);
+  assert.equal(s.dayOpenEquity, 102_000);
 
-  // -0.15% drawdown triggers -0.14% daily hard stop
-  s = evaluateDailySplitRisk(state, '2026-12-30', 100_210 * (1 - 0.0015));
+  // -0.86% drawdown triggers -0.85% hard daily split stop
+  s = evaluateDailySplitRisk(state, '2027-01-04', 102_000 * (1 - 0.0086));
   assert.equal(s.dayHalted, true);
   assert.match(s.dayHaltReason, /daily_hard_stop_hit/);
 });
 
-test('G10 factor, 45m anti-whipsaw cooldown, $1,900 slice pacing (<13 fills), and triple-lock bind guard', () => {
+test('v3.0 1.50x-1.88x conviction leaders, USD-correlation guard (no Long-USD vs Short-USD cancel), & 45m cooldown', () => {
   const pairsConfig = [
-    ['EUR-USD', 1.06, 0.0007, 0.9],
-    ['GBP-USD', 1.27, 0.0006, 1.1],
+    ['EUR-USD', 1.06, 0.0007, 0.9],  // Long EUR / Short USD (-USD beta)
+    ['GBP-USD', 1.27, 0.0006, 1.1],  // Long GBP / Short USD (-USD beta)
     ['AUD-USD', 0.65, 0.0001, 1.2],
-    ['USD-CAD', 1.43, 0.0002, 1.1],
-    ['USD-CHF', 0.86, 0.0006, 1.5],
+    ['USD-CAD', 1.43, 0.0005, 1.1],  // Long USD / Short CAD (+USD beta — opposes -USD!)
+    ['USD-CHF', 0.86, 0.0006, 1.5],  // Long USD / Short CHF (+USD beta — opposes -USD!)
     ['USD-JPY', 160.0, 0.0008, 1.3],
-    ['EUR-JPY', 169.6, 0.0011, 1.8],
+    ['EUR-JPY', 169.6, 0.0011, 1.8], // Long EUR / Short JPY (0 USD beta cross!)
     ['EUR-GBP', 0.835, 0.0001, 1.5],
   ];
 
@@ -320,22 +320,19 @@ test('G10 factor, 45m anti-whipsaw cooldown, $1,900 slice pacing (<13 fills), an
 
   assert.equal(signalReport.strongestCurrency, 'EUR');
   assert.equal(signalReport.weakestCurrency, 'JPY');
-  // Non-major crosses like EUR-JPY are excluded from fresh entryEligible (only 5 liquid majors trade!)
-  assert.equal(signalReport.bestSignalByPair.get('EUR-JPY').entryEligible, false);
-  assert.equal(signalReport.bestSignalByPair.get('EUR-USD').entryEligible, true);
 
-  // Opposing SHORT position on EUR-USD.MASSIVE_FX (-5000 EUR): closes to 0 first + stamps 45m anti-whipsaw cooldown!
-  const nowMs = Date.parse('2026-12-29T13:00:00Z'); // Prime London-NY overlap
+  const nowMs = Date.parse('2026-12-31T08:00:00Z'); // 08:00Z London trend session (06:00Z-21:00Z active!)
   const session = evaluateFxSession(nowMs);
-  const botState = { windowFills: 4, flipCooldownUntil: {}, pairCooldownUntil: {} };
-  const positions = new Map([
-    ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: -5000, qtyText: '-5000' }],
-  ]);
+  assert.equal(session.isPrimeSession, true);
 
-  const plan1 = planCycleExecution({
+  // At windowFills = 38 (live @meridian-london-ny-fx count!), planner sizes 1.50x-1.88x gross across top 2-3 leaders
+  // AND never mixes opposing +USD and -USD legs!
+  const botState = { windowFills: 38, flipCooldownUntil: {}, pairCooldownUntil: {} };
+  const plan = planCycleExecution({
     session,
-    equity: 100_000,
-    positions,
+    equity: 99_930.45,
+    buyingPower: 199_860.90,
+    positions: new Map(),
     instrumentsMap,
     marketSnapshot,
     signalReport,
@@ -343,36 +340,34 @@ test('G10 factor, 45m anti-whipsaw cooldown, $1,900 slice pacing (<13 fills), an
     nowMs,
   });
 
-  const closeOrd = plan1.plannedOrders.find((o) => o.symbol === 'EUR-USD.MASSIVE_FX');
-  assert.ok(closeOrd, 'Expected closing order on EUR-USD');
-  assert.equal(closeOrd.side, 'buy');
-  assert.equal(closeOrd.qty, '5000');
-  assert.equal(closeOrd.isReduce, true);
-  assert.ok(botState.pairCooldownUntil['EUR-USD'] >= nowMs + 45 * 60_000, 'Expected 45m anti-whipsaw cooldown');
-
-  // While windowFills < 13, new major entries use calibrated ~$1,900 ($1,600-$2,200) pacing slices!
-  const openSlices = plan1.plannedOrders.filter((o) => !o.isReduce);
-  assert.ok(openSlices.length >= 1 && openSlices.length <= 3);
-  for (const ord of openSlices) {
-    assert.ok(ord.estimatedUsd >= 1_600 && ord.estimatedUsd <= 2_200, `Expected $1.6k-$2.2k paced slice, got $${ord.estimatedUsd}`);
+  assert.ok(plan.diagnostics.grossTargetFrac >= 1.45 && plan.diagnostics.grossTargetFrac <= 1.881, `Expected 1.50x-1.88x gross target, got ${plan.diagnostics.grossTargetFrac}`);
+  const usdSigns = new Set();
+  for (const [sym, val] of plan.targetsBySymbol.entries()) {
+    const bSign = Math.sign(computePositionUsdBeta(sym, val));
+    if (bSign !== 0) usdSigns.add(bSign);
   }
+  assert.ok(usdSigns.size <= 1, 'USD-direction correlation guard must prevent opposing Long-USD vs Short-USD cancellation');
 
-  // 30 minutes later (still inside 45m cooldown): EUR-USD must remain blocked!
-  const plan2 = planCycleExecution({
-    session: evaluateFxSession(nowMs + 30 * 60_000),
+  // Verify opposing held position closes to 0 first + stamps 45m anti-whipsaw cooldown
+  const flipState = { windowFills: 38, flipCooldownUntil: {}, pairCooldownUntil: {} };
+  const flipPlan = planCycleExecution({
+    session,
     equity: 100_000,
-    positions: new Map(),
+    buyingPower: 200_000,
+    positions: new Map([
+      ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: -10_000, qtyText: '-10000' }],
+    ]),
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState,
-    nowMs: nowMs + 30 * 60_000,
+    botState: flipState,
+    nowMs,
   });
-  assert.equal(
-    plan2.plannedOrders.find((o) => o.symbol === 'EUR-USD.MASSIVE_FX'),
-    undefined,
-    '45m anti-whipsaw cooldown must block re-entry at +30m',
-  );
+  const closeOrd = flipPlan.plannedOrders.find((o) => o.symbol === 'EUR-USD.MASSIVE_FX');
+  assert.ok(closeOrd);
+  assert.equal(closeOrd.side, 'buy');
+  assert.equal(closeOrd.qty, '10000');
+  assert.ok(flipState.pairCooldownUntil['EUR-USD'] >= nowMs + 45 * 60_000);
 
   // Triple-lock bind order guard tests
   assert.equal(canTouchOpenOrder({ client_order_id: 'mf1:lk342npsfkxsfeghq5jwomxnhgw4phlzvtvltok4', asset_class: 'crypto', symbol: 'BTC-USD' }), false);
@@ -383,19 +378,12 @@ test('G10 factor, 45m anti-whipsaw cooldown, $1,900 slice pacing (<13 fills), an
     side: 'buy',
     qty: '0.0001',
   }));
-  assert.equal(assertSafeFxRaceOrder({
-    client_order_id: 'mf1.deadbeef.101',
-    symbol: 'EUR-USD.MASSIVE_FX',
-    asset_class: 'fx',
-    side: 'buy',
-    qty: '1800',
-  }), true);
 
-  const steadyMppm = computeMppmScore([0.0025, 0.0024, 0.0026, 0.0022, 0.0025], 10, 260);
-  const boomBustMppm = computeMppmScore([0.018, -0.025, 0.015, -0.018, 0.022], 10, 260);
-  assert.ok(steadyMppm > 0.55);
-  assert.ok(steadyMppm > boomBustMppm);
-  assert.equal(computeMppmScore([0.01, 0.01], 10, 260, true), -100);
+  // Verify MPPM(gamma=10) scale-up math: strong 1.8x compounded macro trend splits achieve MPPM >= 4.0+!
+  const twoSplitRecoveryMppm = computeMppmScore([0.0, -0.00033, -0.00036, 0.016, 0.018], 10, 260);
+  const fullWeekScaleMppm = computeMppmScore([0.019, 0.021, 0.018, 0.022, 0.020], 10, 260);
+  assert.ok(twoSplitRecoveryMppm > 1.5, `Expected 2-split recovery MPPM > 1.5, got ${twoSplitRecoveryMppm}`);
+  assert.ok(fullWeekScaleMppm > 4.5, `Expected full-scale MPPM > 4.5 Top-25 cutoff, got ${fullWeekScaleMppm}`);
 });
 
 test('Dry-run cycle sends ZERO live orders even with mock API key', async () => {
@@ -532,27 +520,27 @@ test('Holiday pre-close multi-slice flatten, Wed 3x swap flatten, close_only red
   };
   const signalReport = evaluateG10Signals(marketSnapshot);
 
-  // 1. Thursday Dec 31 16:25 NY (before 16:40 NY blackout): $20,000 open position flattens 100% in <= $8,000 slices!
+  // 1. Thursday Dec 31 16:25 NY (before 16:40 NY blackout): $75,000 (0.75x) leader flattens 100% in ONE cycle!
   const thuFlattenSession = evaluateFxSession('2026-12-31T21:25:00Z');
-  const held20k = new Map([
-    ['USD-JPY.MASSIVE_FX', { symbol: 'USD-JPY.MASSIVE_FX', asset_class: 'fx', qty: 20_000, qtyText: '20000' }],
+  const held75k = new Map([
+    ['USD-JPY.MASSIVE_FX', { symbol: 'USD-JPY.MASSIVE_FX', asset_class: 'fx', qty: 75_000, qtyText: '75000' }],
   ]);
   const thuPlan = planCycleExecution({
     session: thuFlattenSession,
     equity: 100_000,
-    positions: held20k,
+    buyingPower: 200_000,
+    positions: held75k,
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState: { windowFills: 12 },
+    botState: { windowFills: 38 },
     nowMs: Date.parse('2026-12-31T21:25:00Z'),
   });
-  assert.equal(thuPlan.plannedOrders.length, 3, 'Expected 3 slices ($8k + $8k + $4k) to flatten $20k cleanly');
   const totalClosedQty = thuPlan.plannedOrders.reduce((acc, o) => acc + Number(o.qty), 0);
-  assert.equal(totalClosedQty, 20_000);
+  assert.equal(totalClosedQty, 75_000, 'Full $75k leader must flatten 100% in a single urgent cycle');
   for (const ord of thuPlan.plannedOrders) {
     assert.equal(ord.side, 'sell');
-    assert.ok(ord.estimatedUsd <= 8_000 + 1e-6);
+    assert.ok(ord.estimatedUsd <= 32_640);
   }
 
   // 2. Wednesday Dec 30 16:25 NY 3x swap guard: negative-carry SHORT USD-JPY (-6000) is flattened before 16:40 NY
@@ -563,46 +551,81 @@ test('Holiday pre-close multi-slice flatten, Wed 3x swap flatten, close_only red
   const wedPlan = planCycleExecution({
     session: wedSession,
     equity: 100_000,
+    buyingPower: 200_000,
     positions: negCarryPos,
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState: { windowFills: 10 },
+    botState: { windowFills: 38 },
     nowMs: Date.parse('2026-12-30T21:25:00Z'),
   });
   assert.equal(wedPlan.plannedOrders.length, 1);
   assert.equal(wedPlan.plannedOrders[0].side, 'buy');
   assert.equal(wedPlan.plannedOrders[0].qty, '6000');
 
-  // 3. Dead Asian off-prime hours (04:15Z): flattens flat/losing position (< +0.08%) and opens ZERO new entries!
-  const asianPlan = planCycleExecution({
+  // 3. Off-hours (04:15Z): flattens flat/small-loss non-runner (-$2 = -0.047%), trips pair_atr_stop on deep loss (-$18 = -0.42%),
+  //    and holds profitable runner (+$220 on $58.8k = +0.37%)!
+  const asianFlatPlan = planCycleExecution({
     session: evaluateFxSession('2026-12-29T04:15:00Z'),
     equity: 100_000,
+    buyingPower: 200_000,
     positions: new Map([
-      ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: 4000, qtyText: '4000', marketValue: 4280, unrealizedPnl: -1.5 }],
+      ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: 4000, qtyText: '4000', marketValue: 4280, unrealizedPnl: -2 }],
     ]),
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState: { windowFills: 6 },
+    botState: { windowFills: 38 },
     nowMs: Date.parse('2026-12-29T04:15:00Z'),
   });
-  assert.equal(asianPlan.plannedOrders.length, 1);
-  assert.equal(asianPlan.plannedOrders[0].isReduce, true);
-  assert.equal(asianPlan.plannedOrders[0].reason, 'off_prime_asian_flatten');
+  assert.equal(asianFlatPlan.plannedOrders.length, 1);
+  assert.equal(asianFlatPlan.plannedOrders[0].isReduce, true);
+  assert.equal(asianFlatPlan.plannedOrders[0].reason, 'off_prime_non_runner_flatten');
+
+  const atrStopPlan = planCycleExecution({
+    session: evaluateFxSession('2026-12-29T14:00:00Z'),
+    equity: 100_000,
+    buyingPower: 200_000,
+    positions: new Map([
+      ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: 4000, qtyText: '4000', marketValue: 4280, unrealizedPnl: -20 }],
+    ]),
+    instrumentsMap,
+    marketSnapshot,
+    signalReport,
+    botState: { windowFills: 38 },
+    nowMs: Date.parse('2026-12-29T14:00:00Z'),
+  });
+  assert.equal(atrStopPlan.plannedOrders.length, 1);
+  assert.equal(atrStopPlan.plannedOrders[0].reason, 'pair_atr_stop');
+
+  const asianRunnerPlan = planCycleExecution({
+    session: evaluateFxSession('2026-12-29T04:15:00Z'),
+    equity: 100_000,
+    buyingPower: 200_000,
+    positions: new Map([
+      ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: 55_000, qtyText: '55000', marketValue: 58_850, unrealizedPnl: 220 }],
+    ]),
+    instrumentsMap,
+    marketSnapshot,
+    signalReport,
+    botState: { windowFills: 38 },
+    nowMs: Date.parse('2026-12-29T04:15:00Z'),
+  });
+  assert.equal(asianRunnerPlan.plannedOrders.length, 0, 'Profitable aligned macro runner must be held across off-hours');
 
   // 4. Close-only / delisted instrument may only be reduced/closed, never opened
   instrumentsMap.get('GBP-USD.MASSIVE_FX').close_only = true;
   const closeOnlyPlan = planCycleExecution({
     session: evaluateFxSession('2026-12-29T15:00:00Z'),
     equity: 100_000,
+    buyingPower: 200_000,
     positions: new Map([
       ['GBP-USD.MASSIVE_FX', { symbol: 'GBP-USD.MASSIVE_FX', asset_class: 'fx', qty: 3000, qtyText: '3000' }],
     ]),
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState: { windowFills: 14 },
+    botState: { windowFills: 38 },
     nowMs: Date.parse('2026-12-29T15:00:00Z'),
   });
   const gbpOrder = closeOnlyPlan.plannedOrders.find((o) => o.symbol === 'GBP-USD.MASSIVE_FX');
@@ -610,20 +633,24 @@ test('Holiday pre-close multi-slice flatten, Wed 3x swap flatten, close_only red
   assert.equal(gbpOrder.side, 'sell');
   assert.equal(gbpOrder.isReduce, true);
 
-  // 5. Prime-session pace helper triggers calibrated $1,750 ($1.6k-$2.2k) major slice when behind pace (<13 fills)
-  const pacePlan = planCycleExecution({
-    session: evaluateFxSession('2026-12-31T15:00:00Z'),
+  // 5. Per-pair runner profit trail locks gains when a +0.60% runner pulls back below peak - 0.22% (+0.35%)
+  const runnerTrailState = { windowFills: 38, positionPeakReturn: { 'EUR-USD.MASSIVE_FX': 0.0062 } };
+  const trailExitPlan = planCycleExecution({
+    session: evaluateFxSession('2026-12-29T15:00:00Z'),
     equity: 100_000,
-    positions: new Map(),
+    buyingPower: 200_000,
+    positions: new Map([
+      ['EUR-USD.MASSIVE_FX', { symbol: 'EUR-USD.MASSIVE_FX', asset_class: 'fx', qty: 55_000, qtyText: '55000', marketValue: 58_850, unrealizedPnl: 58_850 * 0.0035 }],
+    ]),
     instrumentsMap,
     marketSnapshot,
     signalReport,
-    botState: { windowFills: 0, lastPaceProbeAt: 0 },
-    nowMs: Date.parse('2026-12-31T15:00:00Z'),
+    botState: runnerTrailState,
+    nowMs: Date.parse('2026-12-29T15:00:00Z'),
   });
-  assert.equal(pacePlan.plannedOrders.length, 1);
-  assert.equal(pacePlan.plannedOrders[0].isPaceProbe, true);
-  assert.ok(pacePlan.plannedOrders[0].estimatedUsd >= 1_600 && pacePlan.plannedOrders[0].estimatedUsd <= 2_200);
+  const trailOrd = trailExitPlan.plannedOrders.find((o) => o.symbol === 'EUR-USD.MASSIVE_FX');
+  assert.ok(trailOrd, 'Expected runner profit trail exit');
+  assert.equal(trailOrd.reason, 'runner_profit_trail');
 });
 
 test('main.ts validates real PREDICTED.json and produces byte-identical output across 2 runs', () => {

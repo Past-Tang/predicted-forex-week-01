@@ -1,8 +1,8 @@
 /**
- * Meridian London-NY FX (v2) — Offline Sandbox Entrypoint (`program/v1`, Node 22+, stdlib only).
+ * Meridian London-NY FX (v3.0) — Offline Sandbox Entrypoint (`program/v1`, Node 22+, stdlib only).
  *
  * Validates `/bot/PREDICTED.json` against every `predicted-forex-week-01` bind-by-receipt
- * hard gate (byte budget <= 16,384, bound v2 handle `meridian-london-ny-fx`, cryptographic
+ * hard gate (byte budget <= 16,384, bound handle `meridian-london-ny-fx`, cryptographic
  * SHA-256 / RFC 4648 base32 `mf1:` bind nonce, far-below-touch $1 BTC-USD resting GTC limit
  * order, and 64-byte Ed25519 witness receipt), then writes byte-identical `/output/PREDICTED.json`.
  */
@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+export const ENGINE_VERSION = '3.0.0';
 const MAX_BIND_FILE_BYTES = 16_384;
 const COMPETITION_SLUG = 'predicted-forex-week-01';
 export const EXPECTED_BOUND_HANDLE = 'meridian-london-ny-fx';
@@ -92,6 +93,9 @@ export function computeDeterministicBindNonce(
 
 /** Verifies RFC 4648 base32 & SHA-256 bind-nonce derivation integrity before validating files. */
 export function verifyCryptoSelfTest(): void {
+  if (!ENGINE_VERSION.startsWith('3.')) {
+    throw new Error(`Unexpected Meridian engine version: ${ENGINE_VERSION}`);
+  }
   const rfcVec = encodeLowerBase32(Buffer.from('foobar', 'utf8'));
   if (rfcVec !== 'mzxw6ytboi') {
     throw new Error(`RFC 4648 base32 self-test failed: got ${rfcVec}`);

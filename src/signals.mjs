@@ -27,14 +27,15 @@ export const POLICY_RATE_ANNUAL_PCT = Object.freeze({
 const BROKER_SWAP_HAIRCUT_PCT = 0.55;
 
 export const DEFAULT_SIGNAL_CONFIG = Object.freeze({
-  maxSpreadBps: 1.8,              // v2 tight live spread gate <= 1.8 bps
-  holdMaxSpreadBps: 2.6,          // tight hold spread ceiling for open majors
+  maxSpreadBps: 2.2,              // v3.0 tight live spread gate (<= 2.2 bps across G10 majors & top crosses)
+  holdMaxSpreadBps: 3.2,          // hold spread ceiling for open runners
   maxDivergenceBps: 25,
-  maxFlashBarAtrMultiple: 3.4,
-  minEfficiencyRatio: 0.34,       // v2 Kaufman Efficiency ER >= 0.34
+  maxFlashBarAtrMultiple: 3.6,
+  minEfficiencyRatio: 0.34,       // v3.0 Kaufman Efficiency ER >= 0.34
+  runnerEfficiencyRatio: 0.42,    // ER >= 0.42 strong macro runner threshold across sessions
   minConviction: 0.36,
-  rsiLongMax: 72,
-  rsiShortMin: 28,
+  rsiLongMax: 74,
+  rsiShortMin: 26,
 });
 
 /** Estimates net annualized carry (% of notional) after typical tom-next financing spread. */
@@ -310,6 +311,7 @@ export function evaluateG10Signals(marketSnapshot, config = {}) {
       csDiff,
       pairTrendZ: diag.pairTrendZ,
       efficiencyRatio: diag.efficiencyRatio,
+      isStrongRunner: diag.efficiencyRatio >= cfg.runnerEfficiencyRatio,
       emaAligned,
       rsi15m: diag.rsi15m,
       rsi1h: diag.rsi1h,

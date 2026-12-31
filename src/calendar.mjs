@@ -1,11 +1,11 @@
 /**
- * Meridian London-NY FX (v2) — Exact 17:00 America/New_York Split Clock,
- * Prime London/NY Overlap Filter (07:00Z–19:30Z), and 16:40–17:20 NY Rollover Shield.
+ * Meridian London-NY FX (v3.0) — Exact 17:00 America/New_York Split Clock,
+ * Expanded 06:00Z–21:00Z Active London + NY Window, and 16:40–17:20 NY Rollover Shield.
  */
 
 export const FX_TIMEZONE = 'America/New_York';
-export const PRIME_SESSION_START_UTC_MIN = 7 * 60;       // 07:00 UTC (London open)
-export const PRIME_SESSION_END_UTC_MIN = 19 * 60 + 30;   // 19:30 UTC (London/NY overlap & afternoon peak)
+export const PRIME_SESSION_START_UTC_MIN = 6 * 60;       // 06:00 UTC (Frankfurt/London early momentum)
+export const PRIME_SESSION_END_UTC_MIN = 21 * 60;        // 21:00 UTC (full London + NY active window)
 
 export const RACE_FX_SPLITS = Object.freeze([
   '2026-12-28',
@@ -136,7 +136,7 @@ export function evaluateFxSession(input = Date.now()) {
     flattenTripleSwap: false,
     isThursdayUsdcadTripleSwap: ny.weekday === 'Thu' && ny.minuteOfDay >= 16 * 60 + 15 && ny.minuteOfDay < 16 * 60 + 40,
     phase: isPrimeSession ? 'ACTIVE_PRIME_LONDON_NY' : 'OFF_PRIME_ASIAN_GUARD',
-    reason: isPrimeSession ? 'prime_london_ny_session_0700z_1930z' : 'off_prime_zero_new_entries_outside_0700z_1930z',
+    reason: isPrimeSession ? 'prime_london_ny_session_0600z_2100z' : 'off_prime_runner_hold_only_outside_0600z_2100z',
   };
 
   // (a) Pre-open blackout: strictly before Sunday Dec 27, 2026 17:21:00 America/New_York
@@ -261,7 +261,7 @@ export function describeSessionTransition(session) {
     return 'race window closed (Mon Jan 4 16:40 NY lock)';
   }
   if (session.phase === 'OFF_PRIME_ASIAN_GUARD') {
-    return 'off-prime Asian guard (0 new entries outside 07:00Z-19:30Z London/NY)';
+    return 'off-prime runner guard (0 new entries outside 06:00Z-21:00Z London/NY; profitable ER>=0.42 runners held)';
   }
   return `prime London/NY FX split ${session.fxDayKey} (#${session.splitIndex}/5)`;
 }

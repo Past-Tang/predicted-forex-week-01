@@ -14,13 +14,16 @@
 
 export const CORE_G10_CURRENCIES = Object.freeze(['USD', 'EUR', 'GBP', 'JPY', 'AUD', 'CAD', 'CHF']);
 
-/** Tightest liquid G10 major pairs traded by Meridian London-NY FX (v2). */
+/** Liquid G10 FX pairs eligible for Meridian London-NY FX (v3.0) high-conviction leaders. */
 export const LIQUID_G10_MAJORS = Object.freeze([
   'EUR-USD',
   'GBP-USD',
   'AUD-USD',
   'USD-JPY',
   'USD-CAD',
+  'USD-CHF',
+  'EUR-JPY',
+  'EUR-GBP',
 ]);
 
 export const DEFAULT_G10_PAIRS = Object.freeze([
@@ -631,8 +634,8 @@ export class FxFeedManager {
         const isMajor = base === 'USD' || quote === 'USD';
         const isG10 = CORE_G10_CURRENCIES.includes(base) && CORE_G10_CURRENCIES.includes(quote);
         const utcHr = new Date(nowMs).getUTCHours();
-        const inLiquidHours = utcHr >= 7 && utcHr < 20;
-        if (kt && kt.spreadBps <= 1.8) {
+        const inLiquidHours = utcHr >= 6 && utcHr < 21;
+        if (kt && kt.spreadBps <= 2.2) {
           mid = symRef ?? kt.mid;
           bid = kt.bid;
           ask = kt.ask;

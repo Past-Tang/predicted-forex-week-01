@@ -50,6 +50,7 @@ export function loadBotState(stateFile) {
     lastPaceProbeAt: 0,
     flipCooldownUntil: {},
     pairCooldownUntil: {},
+    positionPeakReturn: {},
     lastHeldSide: {},
     venuePenaltyUntil: {},
   };
@@ -62,6 +63,7 @@ export function loadBotState(stateFile) {
       seq: Math.max(fallback.seq, Number(parsed.seq || 0)),
       flipCooldownUntil: parsed.flipCooldownUntil || {},
       pairCooldownUntil: parsed.pairCooldownUntil || {},
+      positionPeakReturn: parsed.positionPeakReturn || {},
       lastHeldSide: parsed.lastHeldSide || {},
       venuePenaltyUntil: parsed.venuePenaltyUntil || {},
     };
@@ -90,6 +92,7 @@ export function saveBotState(stateFile, botState) {
     lastPaceProbeAt: botState.lastPaceProbeAt,
     flipCooldownUntil: botState.flipCooldownUntil || {},
     pairCooldownUntil: botState.pairCooldownUntil || {},
+    positionPeakReturn: botState.positionPeakReturn || {},
     lastHeldSide: botState.lastHeldSide || {},
     venuePenaltyUntil: botState.venuePenaltyUntil || {},
   };
@@ -238,8 +241,9 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
 
   const session = evaluateFxSession(nowMs);
 
-  // 1. Pull live account, positions, fills, clock, and dynamic FX instruments (or dry-run fallback if unauthenticated)
+  // 1. Pull live account, buying_power, positions, fills, clock, and dynamic FX instruments
   let equity = 100_000;
+  let buyingPower = 200_000;
   let positions = new Map();
   let instruments = [];
   let fxClock = null;
@@ -265,6 +269,8 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
     if (!Number.isFinite(equity) || equity <= 0) {
       throw new Error(`Invalid account equity from /v1/account: ${account?.equity}`);
     }
+    const rawBp = Number(account?.buying_power ?? equity * 2);
+    buyingPower = Number.isFinite(rawBp) && rawBp > 0 ? rawBp : equity * 2;
 
     for (const p of posDoc?.items || []) {
       if (p.asset_class && p.asset_class !== 'fx') continue;
@@ -313,10 +319,11 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
   // 3. Evaluate 7-currency G10 cross-sectional strength & pair signals
   const signalReport = evaluateG10Signals(marketSnapshot);
 
-  // 4. Run MPPM(gamma=10) risk projection, split ratchet/stop, and <= $8,000 order slicer
+  // 4. Run v3.0 1.50x-1.88x MPPM(gamma=10) leader planner, uncapped trailing ratchet, and order slicer
   const plan = planCycleExecution({
     session: effectiveSession,
     equity,
+    buyingPower,
     positions,
     instrumentsMap,
     marketSnapshot,
@@ -332,6 +339,8 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
     `fxDay=${session.fxDayKey}(#${session.splitIndex})`,
     `phase=${plan.diagnostics.mode}`,
     `eq=$${equity.toFixed(2)}`,
+    `bp=$${buyingPower.toFixed(0)}`,
+    `gross=${plan.diagnostics.grossTargetFrac.toFixed(2)}x`,
     `dayRet=${(plan.splitStatus.dayReturn * 100).toFixed(3)}%`,
     `peak=${(plan.splitStatus.dayPeakReturn * 100).toFixed(3)}%`,
     `lock=${plan.splitStatus.dayLockedFloorReturn !== null ? `${(plan.splitStatus.dayLockedFloorReturn * 100).toFixed(2)}%` : 'none'}`,
@@ -364,6 +373,7 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
       : planCycleExecution({
           session: previewSession,
           equity,
+          buyingPower,
           positions,
           instrumentsMap,
           marketSnapshot,
@@ -372,6 +382,7 @@ export async function runBotCycle(runtime, nowMs = Date.now()) {
             ...botState,
             flipCooldownUntil: { ...botState.flipCooldownUntil },
             pairCooldownUntil: { ...(botState.pairCooldownUntil || {}) },
+            positionPeakReturn: { ...(botState.positionPeakReturn || {}) },
           },
           nowMs,
           dryRun: true,
@@ -541,7 +552,7 @@ async function main() {
   process.once('SIGTERM', () => onSignal('SIGTERM'));
 
   console.log(
-    `[meridian-london-ny-fx] starting (mode=${flags.dryRun ? 'DRY_RUN' : 'LIVE'}, commit8=${rawCommit8}, pollSec=${pollSec}, stateFile=${stateFile})`,
+    `[meridian-london-ny-fx v3.0] starting (mode=${flags.dryRun ? 'DRY_RUN' : 'LIVE'}, commit8=${rawCommit8}, pollSec=${pollSec}, stateFile=${stateFile})`,
   );
 
   while (!stopping) {

@@ -21,30 +21,48 @@
 import { LIQUID_G10_MAJORS, parseFxSymbol, qtyToUsd, usdToRawQty } from './feeds.mjs';
 import { estimateNetCarryAnnualPct } from './signals.mjs';
 
+/**
+ * High-scale v3.0 daily profit-lock parameters (NO low +0.08% micro-halt!):
+ *   - Initial floor +0.65% (+$650) arms ONLY once dayPeakReturn >= +1.10% (+$1,100)
+ *   - Continuous uncapped trail above +1.40%: lockedFloor = dayPeakReturn - 0.38%
+ *   - Hard daily split stop: -0.85% (-$850)
+ */
 export const PROFIT_LOCK_TIERS = Object.freeze([
-  { trigger: 0.0008, lock: 0.00035, grossScale: 0.90 }, // +0.08% (+$80)  -> lock +0.035% (+$35)
-  { trigger: 0.0018, lock: 0.0010,  grossScale: 0.76 }, // +0.18% (+$180) -> lock +0.10%  (+$100)
-  { trigger: 0.0035, lock: 0.0022,  grossScale: 0.56 }, // +0.35% (+$350) -> lock +0.22%  (+$220)
+  { trigger: 0.0110, lock: 0.0065, grossScale: 1.00 }, // +1.10% (+$1,100) -> lock +0.65% (+$650)
 ]);
 
 export const DEFAULT_RISK_CONFIG = Object.freeze({
-  maxGrossLeverage: 0.28,           // <= 28% gross ($28,000, >= 72% USD cash reserve!)
-  maxPairEquityFrac: 0.10,          // <= 10% equity ($10,000) per pair
-  maxConcurrentPairs: 3,            // <= 3 concurrent liquid G10 major pairs
-  maxNetUsdBetaFrac: 0.18,          // <= 18% net directional USD exposure ($18,000)
-  maxSingleCurrencyFrac: 0.20,      // <= 20% single non-USD G10 currency concentration
-  maxOrderSliceUsd: 8_000,          // <= $8,000 normal slice once window_fills >= 13
-  pacedEntrySliceUsd: 1_900,        // $1,900 ($1,600-$2,200) calibrated pacing while window_fills < 13
-  pacedFillCutoff: 13,              // switch from $1.9k paced slices to full slices at 13 fills
-  minRebalanceAbsUsd: 1_800,        // >= $1,800 absolute floor before any trim/add
-  relativeDeadbandFrac: 0.25,       // >= 25% of |targetUsd| deadband (eliminates rebalance ping-pong!)
+  maxGrossLeverage: 1.88,             // 1.50x–1.88x total gross notional within 2.0x ($199.8k) buying power
+  buyingPowerBufferFrac: 0.95,        // never exceed 95% of reported top-level account buying_power
+  minLeaderEquityFrac: 0.55,          // 0.55x equity ($55,000) standard ER >= 0.34 leader
+  midLeaderEquityFrac: 0.65,          // 0.65x equity ($65,000) strong ER >= 0.38 leader
+  maxPairEquityFrac: 0.75,            // 0.75x equity ($75,000) premier ER >= 0.45 trend leader
+  maxConcurrentPairs: 3,              // concentrate into top 2–3 highest-conviction G10 leaders
+  maxNetUsdBetaFrac: 1.88,            // aligned USD macro wave allowed across 2–3 non-cancelling leaders
+  maxSingleCurrencyFrac: 1.30,        // allows #1 G10 leader currency across 2 counter-currencies (e.g. EUR-USD + EUR-JPY)
+  maxOrderSliceUsd: 19_000,           // <= $19,000 (~19% equity < 25% venue single-order add cap)
+  maxCloseSliceUsd: 32_000,           // reducing/closing orders have no 25% add cap or volume_cap
+  pacedEntrySliceUsd: 4_500,          // only used if window_fills < 13 on a brand-new account
+  pacedFillCutoff: 13,                // @meridian-london-ny-fx already has 38 fills (>= 13 -> full $19k slices)
+  minRebalanceAbsUsd: 5_000,          // >= $5,000 absolute floor before any trim/add
+  relativeDeadbandFrac: 0.22,         // >= 22% of |targetUsd| deadband (zero rebalance churn)
   antiWhipsawCooldownMs: 45 * 60 * 1000, // 45m per-pair cooldown after ANY close or trim
   flipCooldownMs: 45 * 60 * 1000,        // 45m flip cooldown
-  dailyHardStopReturn: -0.0014,     // -0.14% (-$140) 17:00 NY split stop -> 100% cash until next 17:21 NY
-  offPrimeHoldMinReturn: 0.0008,    // > +0.08% unrealized return required to keep holding outside 07:00Z-19:30Z
-  positionLossTrimFrac: -0.0009,    // -0.09% equity drag early cut if conviction fades
+  dailyProfitArmTrigger: 0.0110,      // +1.10% arms +0.65% floor
+  dailyProfitInitialLock: 0.0065,     // +0.65% initial locked floor
+  dailyTrailStartTrigger: 0.0140,     // >= +1.40% trails continuously uncapped at peak - 0.38%
+  dailyTrailGap: 0.0038,              // 0.38% trailing cushion on big trend days
+  dailyHardStopReturn: -0.0085,       // -0.85% (-$850) hard 17:00 NY split stop
+  pairAtrStopMultiple: 1.45,          // tight per-pair ATR adverse move stop
+  pairHardPriceStopFrac: -0.0042,     // max -0.42% (~42 pips) adverse underlying move per pair
+  runnerBreakevenArmFrac: 0.0024,     // +0.24% underlying gain arms +0.05% breakeven+ floor
+  runnerBreakevenLockFrac: 0.0005,
+  runnerTrailStartFrac: 0.0048,       // +0.48% underlying gain trails at peakPosRet - 0.22%
+  runnerTrailGapFrac: 0.0022,
+  offPrimeRunnerMinEr: 0.42,          // hold profitable ER >= 0.42 runners across 21:00Z-06:00Z off-hours
+  offPrimeHoldMinReturn: 0.0006,      // or >= +0.06% in-the-money aligned trend with tight trailing stop
   targetWindowFills: 13,
-  paceProbeNotionalUsd: 1_750,      // $1,750 calibrated slice if behind pace during 07:00Z-19:30Z
+  paceProbeNotionalUsd: 2_500,
   paceProbeCooldownMs: 45 * 60 * 1000,
 });
 
@@ -249,8 +267,8 @@ export function projectTargetsToRiskCaps(rawTargets, equity, config = {}) {
 }
 
 /**
- * Updates 17:00 America/New_York daily split state (`dayOpenEquity`, `-0.24%` hard stop,
- * and 4-tier profit-lock ratchet). Mutates and returns `dayState`.
+ * Updates 17:00 America/New_York daily split state (`dayOpenEquity`, `-0.85%` hard stop,
+ * `+1.10% -> +0.65%` initial profit lock, and `>= +1.40% -> dayPeakReturn - 0.38%` uncapped trail).
  */
 export function evaluateDailySplitRisk(dayState, fxDayKey, equity, config = {}) {
   const cfg = { ...DEFAULT_RISK_CONFIG, ...config };
@@ -269,14 +287,18 @@ export function evaluateDailySplitRisk(dayState, fxDayKey, equity, config = {}) 
     dayState.dayPeakReturn = dayReturn;
   }
 
-  let activeGrossScale = 1.0;
-  for (const tier of PROFIT_LOCK_TIERS) {
-    if (dayState.dayPeakReturn >= tier.trigger) {
-      if (dayState.dayLockedFloorReturn === null || tier.lock > dayState.dayLockedFloorReturn) {
-        dayState.dayLockedFloorReturn = tier.lock;
-      }
-      activeGrossScale = tier.grossScale;
-    }
+  let candidateFloor = null;
+  if (dayState.dayPeakReturn >= cfg.dailyTrailStartTrigger) {
+    candidateFloor = Math.max(cfg.dailyProfitInitialLock, dayState.dayPeakReturn - cfg.dailyTrailGap);
+  } else if (dayState.dayPeakReturn >= cfg.dailyProfitArmTrigger) {
+    candidateFloor = cfg.dailyProfitInitialLock;
+  }
+
+  if (
+    candidateFloor !== null &&
+    (dayState.dayLockedFloorReturn === null || candidateFloor > dayState.dayLockedFloorReturn)
+  ) {
+    dayState.dayLockedFloorReturn = Number(candidateFloor.toFixed(6));
   }
 
   if (!dayState.dayHalted) {
@@ -297,7 +319,7 @@ export function evaluateDailySplitRisk(dayState, fxDayKey, equity, config = {}) 
     dayLockedFloorReturn: dayState.dayLockedFloorReturn,
     dayHalted: dayState.dayHalted,
     dayHaltReason: dayState.dayHaltReason,
-    activeGrossScale,
+    activeGrossScale: 1.0,
   };
 }
 
@@ -339,7 +361,8 @@ export function computeRequiredPaceFills(splitIndex, hoursIntoFxDay, targetWindo
 export function planCycleExecution({
   session,
   equity,
-  positions,       // Map<symbol, { symbol, qty, qtyText, asset_class }>
+  buyingPower = equity * 2,
+  positions,       // Map<symbol, { symbol, qty, qtyText, asset_class, avgCost, marketValue, unrealizedPnl }>
   instrumentsMap,  // Map<symbol, Instrument>
   marketSnapshot,
   signalReport,
@@ -351,6 +374,7 @@ export function planCycleExecution({
   const cfg = { ...DEFAULT_RISK_CONFIG, ...config };
   botState.flipCooldownUntil = botState.flipCooldownUntil || {};
   botState.pairCooldownUntil = botState.pairCooldownUntil || {};
+  botState.positionPeakReturn = botState.positionPeakReturn || {};
   botState.lastHeldSide = botState.lastHeldSide || {};
   botState.venuePenaltyUntil = botState.venuePenaltyUntil || {};
 
@@ -386,6 +410,28 @@ export function planCycleExecution({
     openSymbolByPair.set(parsed.pair, pos.symbol);
     botState.lastHeldSide[parsed.pair] = { sign: Math.sign(pos.qty), at: nowMs };
   }
+  // Clear stale peak return trackers for any symbol no longer held
+  for (const trackedSym of Object.keys(botState.positionPeakReturn)) {
+    const p = positions.get(trackedSym);
+    if (!p || !(Math.abs(Number(p.qty || 0)) > 0)) {
+      delete botState.positionPeakReturn[trackedSym];
+    }
+  }
+
+  const estimatePositionReturnFrac = (pos, sym, midPrice) => {
+    const q = Number(pos?.qty || 0);
+    if (!q) return 0;
+    const posUsdAbs = Math.abs(qtyToUsd(sym, q, midPrice, marketSnapshot.usdRates, pos?.marketValue));
+    const unr = Number(pos?.unrealizedPnl);
+    if (Number.isFinite(unr) && posUsdAbs > 0) {
+      return unr / posUsdAbs;
+    }
+    const avg = Number(pos?.avgCost);
+    if (Number.isFinite(avg) && avg > 0 && Number.isFinite(midPrice) && midPrice > 0) {
+      return (Math.sign(q) * (midPrice - avg)) / avg;
+    }
+    return 0;
+  };
 
   // 1. Construct raw target notional map (`symbol -> signedUsdNotional`)
   const rawTargets = new Map();
@@ -430,27 +476,28 @@ export function planCycleExecution({
       const alignedHold = existingSign !== 0 && existingSign === chosenSig.direction;
       const inPairCooldown = (botState.pairCooldownUntil[pair] || 0) > nowMs;
 
-      // Off-prime Asian / late-NY guard (outside 07:00Z-19:30Z): ZERO new entries;
-      // hold an existing position ONLY when unrealized profit > +0.08% on notional and direction remains aligned!
+      // Off-prime runner guard (outside 06:00Z-21:00Z): ZERO new entries;
+      // keep holding profitable ER >= 0.42 macro runners (or >= +0.06% aligned winners) across sessions!
+      let offPrimeRunnerHold = false;
       if (session.offPrimeManageOnly) {
         if (!alignedHold) continue;
-        const posUsdAbs = Math.abs(
-          qtyToUsd(chosenSig.symbol, existingPos.qty, chosenSig.mid, marketSnapshot.usdRates, existingPos.marketValue),
-        );
-        const unr = Number(existingPos.unrealizedPnl);
-        const posRet = Number.isFinite(unr) && posUsdAbs > 0 ? unr / posUsdAbs : 0;
-        if (!(posRet > cfg.offPrimeHoldMinReturn)) {
+        const posRet = estimatePositionReturnFrac(existingPos, chosenSig.symbol, chosenSig.mid);
+        const runnerQualifies =
+          (chosenSig.efficiencyRatio >= cfg.offPrimeRunnerMinEr && posRet > 0.0002) ||
+          posRet >= cfg.offPrimeHoldMinReturn;
+        if (!runnerQualifies) {
           continue;
         }
+        offPrimeRunnerHold = true;
       }
 
       // During 45m anti-whipsaw cooldown, never select a flat pair for fresh entry
       if (!alignedHold && inPairCooldown) continue;
 
-      // Hysteresis: keep holding an open aligned trend (do not dump a winning breakout just because RSI > 72;
-      // RSI exhaustion blocks chasing fresh entries, while open aligned trends ride until momentum decays!)
+      // Hysteresis: keep holding an open aligned trend (do not dump a consolidating overnight runner or RSI > 72 breakout;
+      // breakeven & profit trailing stops protect open runners!)
       const qualifies = alignedHold
-        ? (chosenSig.holdSpreadOk && chosenSig.conviction >= 0.18)
+        ? (chosenSig.holdSpreadOk && (offPrimeRunnerHold || chosenSig.conviction >= 0.18))
         : (session.allowNewEntries && chosenSig.entryEligible);
 
       if (!qualifies) continue;
@@ -470,10 +517,25 @@ export function planCycleExecution({
 
     candidates.sort((a, b) => b.rankScore - a.rankScore);
 
-    // Closed-triangle redundancy guard: never select the 3rd leg of an already-spanned 3-currency loop
-    // (e.g., if EUR-USD and GBP-USD are selected, EUR-GBP is redundant synthetic overlap!).
+    // Closed-triangle redundancy guard + USD-Direction Correlation Guard:
+    //   1. Never select the 3rd leg of an already-spanned 3-currency loop.
+    //   2. Never pair opposing USD-beta majors (Long-USD vs Short-USD) that cancel out macro USD direction!
     const selected = [];
     const adj = new Map();
+    let dominantUsdBetaSign = 0;
+
+    // Seed dominant USD direction from any already-open aligned position first
+    for (const pos of openFxPositions) {
+      const sig = signalReport.signalsBySymbol.get(pos.symbol);
+      if (sig && Math.sign(pos.qty) === sig.direction) {
+        const bSign = Math.sign(computePositionUsdBeta(pos.symbol, sig.direction));
+        if (bSign !== 0) {
+          dominantUsdBetaSign = bSign;
+          break;
+        }
+      }
+    }
+
     const areConnected = (start, goal) => {
       if (!adj.has(start) || !adj.has(goal)) return false;
       const visited = new Set([start]);
@@ -493,21 +555,32 @@ export function planCycleExecution({
 
     for (const cand of candidates) {
       if (selected.length >= cfg.maxConcurrentPairs) break;
-      const { base, quote, symbol } = cand.sig;
+      const { base, quote, symbol, direction } = cand.sig;
       const isCurrentlyHeld = positions.has(symbol) && Math.abs(positions.get(symbol).qty) > 0;
-      if (!isCurrentlyHeld && areConnected(base, quote)) {
-        continue;
+      const candUsdBetaSign = Math.sign(computePositionUsdBeta(symbol, direction));
+
+      if (!isCurrentlyHeld) {
+        if (areConnected(base, quote)) continue;
+        if (dominantUsdBetaSign !== 0 && candUsdBetaSign !== 0 && candUsdBetaSign !== dominantUsdBetaSign) {
+          continue;
+        }
       }
       selected.push(cand);
+      if (dominantUsdBetaSign === 0 && candUsdBetaSign !== 0) {
+        dominantUsdBetaSign = candUsdBetaSign;
+      }
       if (!adj.has(base)) adj.set(base, new Set());
       if (!adj.has(quote)) adj.set(quote, new Set());
       adj.get(base).add(quote);
       adj.get(quote).add(base);
     }
 
-    // Allocate target notional preserving ALREADY-OPEN aligned positions first so a flickering 3rd pair
-    // NEVER forces cross-pair cascade trims on existing healthy positions!
-    const effectiveMaxGrossUsd = cfg.maxGrossLeverage * splitStatus.activeGrossScale * equity;
+    // Concentrate 1.50x-1.88x gross notional across top 2-3 highest-conviction G10 leaders (0.55x-0.75x per leader),
+    // strictly within buyingPower * 0.95 and preserving ALREADY-OPEN aligned leaders first!
+    const bpCapUsd = Number.isFinite(buyingPower) && buyingPower > 0
+      ? buyingPower * cfg.buyingPowerBufferFrac
+      : cfg.maxGrossLeverage * equity;
+    const effectiveMaxGrossUsd = Math.min(cfg.maxGrossLeverage * splitStatus.activeGrossScale * equity, bpCapUsd);
     const maxUsdBetaUsd = cfg.maxNetUsdBetaFrac * equity;
     let usedGrossUsd = 0;
     let usedUsdBeta = 0;
@@ -524,18 +597,25 @@ export function planCycleExecution({
         : 0;
       const isAlignedHeld = heldPos && Math.sign(heldPos.qty) === sig.direction;
 
-      // Discrete two-tier target sizing (8.8% standard / 10.0% high conviction)
-      const tierFrac = sig.conviction >= 0.72 ? cfg.maxPairEquityFrac : cfg.maxPairEquityFrac * 0.88;
+      // Discrete 3-tier conviction leader sizing: 0.55x standard, 0.65x strong (ER>=0.38), 0.75x premier (ER>=0.45)
+      let tierFrac = cfg.minLeaderEquityFrac;
+      if (sig.efficiencyRatio >= 0.45 && sig.conviction >= 0.80) {
+        tierFrac = cfg.maxPairEquityFrac;
+      } else if (sig.efficiencyRatio >= 0.38 || sig.conviction >= 0.65 || orderedSelected.length === 2) {
+        tierFrac = orderedSelected.length === 2 && sig.efficiencyRatio >= 0.38
+          ? cfg.maxPairEquityFrac
+          : cfg.midLeaderEquityFrac;
+      }
+
       let desiredAbsUsd = Math.min(cfg.maxPairEquityFrac * equity, tierFrac * splitStatus.activeGrossScale * equity);
       if (isAlignedHeld && Math.abs(heldSignedUsd) > 0) {
-        // Keep stable target anchored near existing healthy size if already built within cap
         desiredAbsUsd = Math.min(cfg.maxPairEquityFrac * equity, Math.max(desiredAbsUsd, Math.abs(heldSignedUsd)));
       }
 
       const remGross = Math.max(0, effectiveMaxGrossUsd - usedGrossUsd);
       desiredAbsUsd = Math.min(desiredAbsUsd, remGross);
 
-      const unitBetaSign = computePositionUsdBeta(sig.symbol, sig.direction); // +1, -1, or 0
+      const unitBetaSign = computePositionUsdBeta(sig.symbol, sig.direction);
       if (unitBetaSign > 0) {
         const maxAddPosBeta = Math.max(0, maxUsdBetaUsd - usedUsdBeta);
         desiredAbsUsd = Math.min(desiredAbsUsd, maxAddPosBeta);
@@ -592,8 +672,11 @@ export function planCycleExecution({
     }
   }
 
-  // 2. Project targets onto MPPM(gamma=10) caps (<= 22% pair, <= 0.85x gross, <= 0.35x net USD beta)
-  const effectiveGrossCap = cfg.maxGrossLeverage * splitStatus.activeGrossScale;
+  // 2. Project targets onto v3.0 MPPM(gamma=10) caps (<= 0.75x pair, <= 1.88x gross & buyingPower*0.95)
+  const bpFracCap = Number.isFinite(buyingPower) && buyingPower > 0 && equity > 0
+    ? (buyingPower * cfg.buyingPowerBufferFrac) / equity
+    : cfg.maxGrossLeverage;
+  const effectiveGrossCap = Math.min(cfg.maxGrossLeverage * splitStatus.activeGrossScale, bpFracCap);
   const targetsBySymbol = projectTargetsToRiskCaps(rawTargets, equity, {
     ...cfg,
     maxGrossLeverage: effectiveGrossCap,
@@ -634,12 +717,36 @@ export function planCycleExecution({
       targetsBySymbol.set(symbol, 0);
     }
 
-    // Early single-position loss cut: if unrealized PnL drag <= -0.14% of equity and conviction faded (< 0.25), flatten
-    if (heldSign !== 0 && targetUsd !== 0 && Number.isFinite(pos.unrealizedPnl) && equity > 0) {
-      const sig = signalReport.signalsBySymbol.get(symbol);
-      if ((pos.unrealizedPnl / equity) <= cfg.positionLossTrimFrac && (sig?.conviction ?? 0) < 0.25) {
+    // Per-pair tight ATR stop + runner breakeven & continuous profit trailing stop
+    let pairStopReason = null;
+    if (heldSign !== 0) {
+      const sig = signalReport.signalsBySymbol.get(symbol) ?? signalReport.bestSignalByPair.get(parsed.pair);
+      const posRetFrac = estimatePositionReturnFrac(pos, symbol, snap?.mid);
+      const prevPeak = Number(botState.positionPeakReturn[symbol] || 0);
+      const peakPosRet = Math.max(prevPeak, posRetFrac);
+      botState.positionPeakReturn[symbol] = peakPosRet;
+
+      const atrFrac = sig?.atrFrac15m ?? 0.0022;
+      const atrStopFloor = -Math.min(
+        Math.abs(cfg.pairHardPriceStopFrac),
+        Math.max(0.0026, cfg.pairAtrStopMultiple * atrFrac),
+      );
+
+      if (posRetFrac <= atrStopFloor) {
         targetUsd = 0;
         targetsBySymbol.set(symbol, 0);
+        pairStopReason = 'pair_atr_stop';
+      } else if (peakPosRet >= cfg.runnerTrailStartFrac) {
+        const trailGap = session.offPrimeManageOnly ? 0.0016 : cfg.runnerTrailGapFrac;
+        if (posRetFrac <= peakPosRet - trailGap) {
+          targetUsd = 0;
+          targetsBySymbol.set(symbol, 0);
+          pairStopReason = 'runner_profit_trail';
+        }
+      } else if (peakPosRet >= cfg.runnerBreakevenArmFrac && posRetFrac <= cfg.runnerBreakevenLockFrac) {
+        targetUsd = 0;
+        targetsBySymbol.set(symbol, 0);
+        pairStopReason = 'runner_breakeven_lock';
       }
     }
 
@@ -742,9 +849,10 @@ export function planCycleExecution({
       const closeSide = heldSign > 0 ? 'sell' : 'buy';
       const urgentReason = urgentFlattenAll
         ? (splitStatus.dayHaltReason || session.reason)
-        : (session.flattenTripleSwap
-            ? 'wednesday_3x_swap_flatten'
-            : (session.offPrimeManageOnly ? 'off_prime_asian_flatten' : 'signal_exit_or_flip_close'));
+        : (pairStopReason ||
+            (session.flattenTripleSwap
+              ? 'wednesday_3x_swap_flatten'
+              : (session.offPrimeManageOnly ? 'off_prime_non_runner_flatten' : 'signal_exit_or_flip_close')));
 
       // Stamp 45m per-pair anti-whipsaw cooldown on ANY close!
       botState.pairCooldownUntil[parsed.pair] = Math.max(
@@ -755,16 +863,17 @@ export function planCycleExecution({
         Number(botState.flipCooldownUntil[parsed.pair] || 0),
         nowMs + cfg.flipCooldownMs,
       );
+      delete botState.positionPeakReturn[symbol];
 
-      // Slice closes to <= $8,000 per order! If urgentFlattenAll or Wednesday 3x swap flatten,
-      // emit all sequential <= $8,000 slices for this cycle so the position reaches 0 immediately.
-      const maxSlicesThisCycle = (urgentFlattenAll || session.flattenTripleSwap || session.offPrimeManageOnly) ? 4 : 1;
+      // Reducing orders have NO 25% add cap or volume_cap: slice closes up to maxCloseSliceUsd ($32k)
+      // across up to 6 slices so even a full 0.75x ($75k) leader flattens 100% in ONE cycle!
+      const closeSliceCapUsd = cfg.maxCloseSliceUsd ?? 32_000;
+      const maxSlicesThisCycle = (urgentFlattenAll || session.flattenTripleSwap || session.offPrimeManageOnly || Boolean(pairStopReason)) ? 6 : 3;
       let remQty = absHeldQty;
 
       for (let sIdx = 0; sIdx < maxSlicesThisCycle && remQty > 0; sIdx += 1) {
         const remUsd = remQty * effectiveUnitUsd;
-        if (remUsd <= cfg.maxOrderSliceUsd * 1.02 || sIdx === maxSlicesThisCycle - 1 && remUsd <= cfg.maxOrderSliceUsd * 1.15) {
-          // Final slice closes exact remaining position
+        if (remUsd <= closeSliceCapUsd * 1.02 || (sIdx === maxSlicesThisCycle - 1 && remUsd <= closeSliceCapUsd * 1.25)) {
           const exactQty = sIdx === 0 ? absHeldQtyText : (formatInstrumentQty(remQty, qtyIncrement, minQty) ?? String(remQty));
           plannedOrders.push({
             symbol,
@@ -779,8 +888,7 @@ export function planCycleExecution({
           });
           remQty = 0;
         } else {
-          let rawSliceQty = usdToRawQty(symbol, cfg.maxOrderSliceUsd, snap?.mid, marketSnapshot.usdRates);
-          // Ensure remaining position doesn't fall into (0, min_qty) dust unless venue auto-sweeps
+          let rawSliceQty = usdToRawQty(symbol, closeSliceCapUsd, snap?.mid, marketSnapshot.usdRates);
           if (remQty - rawSliceQty > 0 && remQty - rawSliceQty < minQtyNum) {
             rawSliceQty = Math.max(minQtyNum, remQty - minQtyNum);
           }
@@ -804,13 +912,12 @@ export function planCycleExecution({
       continue;
     }
 
-    // Calibrated $1,600-$2,200 ($1,900) slice pacing ONLY while windowFills < 13 on opens/adds;
-    // full slices (<= $8,000) once windowFills >= 13 or on any reduce.
+    // Opening / adding slices strictly <= min($19,000, 19% equity) (< 25% venue single-order add cap)
     const currentWindowFills = Number(botState.windowFills || 0);
     const entryCapUsd = currentWindowFills < cfg.pacedFillCutoff
       ? cfg.pacedEntrySliceUsd
-      : Math.min(cfg.maxOrderSliceUsd, equity * 0.20);
-    const effectiveSliceCapUsd = isReducing ? cfg.maxOrderSliceUsd : entryCapUsd;
+      : Math.min(cfg.maxOrderSliceUsd, equity * 0.19);
+    const effectiveSliceCapUsd = isReducing ? (cfg.maxCloseSliceUsd ?? cfg.maxOrderSliceUsd) : entryCapUsd;
     const sliceUsd = Math.min(effectiveSliceCapUsd, Math.abs(deltaUsd));
     let rawSliceQty = sliceUsd / effectiveUnitUsd;
 
